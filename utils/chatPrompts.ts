@@ -17,6 +17,7 @@ import { resolveCharTimeZone, nowInTimeZone } from './timezone';
 import { buildLifeRecordInjection } from './lifeRecords';
 import { isWorkerReachableUrl } from './amsgToolPack';
 import { isAmsg2EnabledForChar } from './amsg2Tasks';
+import { canReadGroup, legacyMirror } from './individualMemory';
 import { getCharNameById } from './charNameRegistry';
 import { getLocalDateKey } from './localDate';
 import { getDailyScheduleForChar } from './dailySchedule';
@@ -404,7 +405,7 @@ export const ChatPrompts = {
                         cap: g.privateContextCap ?? 80,
                         // 已经进入公共话题盒的旧原文不再重复塞进私聊背景；成盒时送达的
                         // group_topic_card 会沿私聊自身的历史/归档链继续被角色感知。
-                        msgs: msgs.filter(m => m.id > (g.archivedThroughMessageId || 0)),
+                        msgs: msgs.filter(m => canReadGroup(m, char.id) && m.id > (g.archivedThroughMessageId || 0)),
                     })))
                 );
                 const allGroupMsgs: (Message & { groupName: string })[] = [];
@@ -433,7 +434,7 @@ export const ChatPrompts = {
                     return `[${dateStr}${relativeAge}] [群：${m.groupName}] ${speakerOf(m)}: ${summarizeGroupMsgContent(m)}`;
                 }).join('\n');
                 return `\n### 【群聊背景 · 你亲历的近期群聊】
-（以下是你所在群里最近的真实聊天记录，按时间排序，发言人已标注；标「你」的就是你自己说的话。这些事你都亲身经历、记得清楚——私聊里对方问起或话题相关时，自然地接上就好，不要装作不知道；也不必刻意逐条汇报群里的动静。）
+（以下是你所在群里最近的真实聊天记录，按时间排序，发言人已标注；标「你」的就是你自己说的话。你只读到这些发言，别人提到的事是转述，不能当作你也在现场——私聊里对方问起或话题相关时，自然地接上就好，不要装作不知道；也不必刻意逐条汇报群里的动静。）
 ${groupLogStr}\n`;
             } catch (e) {
                 console.error("Failed to load group context", e);
@@ -1119,7 +1120,7 @@ options?: { useVisionDescriptions?: boolean; includeTimeGapHint?: boolean;
         const userStartMessageId = (char.contextRangePolicyVersion || 0) >= 1
             ? char.contextUserStartMessageId
             : char.hideBeforeMessageId;
-        let effectiveHistory = messages.filter(m => !userStartMessageId || m.id >= userStartMessageId);
+        let effectiveHistory = messages.filter(m => !legacyMirror(m) && (!userStartMessageId || m.id >= userStartMessageId));
         // Memory Palace: 过滤已被记忆宫殿处理过的消息（由向量记忆替代，节省 token）
         if (processedExcludeIds && processedExcludeIds.size > 0) {
             effectiveHistory = effectiveHistory.filter(m => !processedExcludeIds.has(m.id));

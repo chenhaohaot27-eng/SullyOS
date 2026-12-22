@@ -87,8 +87,8 @@ describe('删除整个剧情', () => {
         expect((await DB.getStoryTheaters()).map(item => item.id)).not.toContain(entryA.id);
         expect((await DB.getStoryTheaters()).map(item => item.id)).toContain(entryB.id);
         expect(await DB.getMessagesByCharId(storyTheaterThreadId(entryA.id), true)).toHaveLength(0);
-        expect((await DB.getMessagesByCharId(ACTOR_ID, true)).some(message => message.id === mirrorA)).toBe(false);
-        expect((await DB.getMessagesByCharId(ACTOR_ID, true)).some(message => message.id === mirrorB)).toBe(true);
+        expect((await DB.getMessagesByCharId(ACTOR_ID, true, true)).some(message => message.id === mirrorA)).toBe(false);
+        expect((await DB.getMessagesByCharId(ACTOR_ID, true, true)).some(message => message.id === mirrorB)).toBe(true);
         expect(await listStoryVectorMemories(entryA.id)).toHaveLength(0);
         expect(await listStoryVectorMemories(entryB.id)).toHaveLength(1);
         expect(await MemoryLinkDB.getByNodeId(NODE_B)).toHaveLength(0);

@@ -1,3 +1,4 @@
+import { personalContext } from '../utils/individualMemory';
 import { withMemoryMutation } from '../utils/memoryMutationGate';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
@@ -247,7 +248,11 @@ const DateApp: React.FC = () => {
     const formatTime = () => `${virtualTime.hours.toString().padStart(2, '0')}:${virtualTime.minutes.toString().padStart(2, '0')}`;
 
     // peek / send / reroll 共用的 LLM 调用（提示词构建统一在 utils/datePrompts.ts）
-    const callLLM = async (messages: ApiMessage[], temperature: number): Promise<string> => {
+    const callLLM = async (messages: ApiMessage[], temperature: number, actor = char): Promise<string> => {
+        if (actor) {
+            const notes = await personalContext(actor.id, String(messages.at(-1)?.content || ''), { groups, includeGroups: true }).catch(() => '');
+            if (notes && messages[0]?.role === 'system') messages = [{ ...messages[0], content: messages[0].content + notes }, ...messages.slice(1)];
+        }
         // Phase 2C：见面请求统一走 chatCompletionClient。OpenAI-compatible 仍请求
         // 原 OpenAI 兼容端点，body 与原 fetch 一致（同样零重试）；apiFormat 为
         // gemini-native 时自动改走 Gemini 原生流式端点，429/上游错误保留原始 message
@@ -451,7 +456,7 @@ const DateApp: React.FC = () => {
                 // 应约见面：把邀请情境作为 peek 场景锚点
                 ...(hint ? { sceneHint: hint } : {}),
             });
-            const content = await callLLM(messages, apiConfig.temperature ?? 0.85);
+            const content = await callLLM(messages, apiConfig.temperature ?? 0.85, c);
             setPeekStatus(content);
 
         } catch (e: any) {

@@ -18,7 +18,7 @@ export async function deleteStoryTheaterData(
     const recipientIds = storyTheaterMemoryRecipientIds(entry);
     const [centralMessages, recipientMessages, vectorNodes] = await Promise.all([
         DB.getMessagesByCharId(threadId, true),
-        Promise.all(recipientIds.map(id => DB.getMessagesByCharId(id, true))),
+        Promise.all(recipientIds.map(id => DB.getMessagesByCharId(id, true, true))),
         listStoryVectorMemories(entry.id),
     ]);
 

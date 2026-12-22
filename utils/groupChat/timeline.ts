@@ -1,4 +1,5 @@
 import { Message } from '../../types';
+import { plainChat } from '../individualMemory';
 import { messageLogText } from './format';
 import { formatRelativeAge } from './relativeTime';
 
@@ -46,7 +47,7 @@ export function buildMemberTimeline(opts: MemberTimelineOptions): string {
     const { privateMsgs, groupMsgs, cap, resolveSpeaker, stickerName } = opts;
 
     const tagged = [
-        ...privateMsgs.slice(-cap).map(m => ({ m, isGroup: false })),
+        ...privateMsgs.filter(plainChat).slice(-cap).map(m => ({ m, isGroup: false })),
         ...groupMsgs.slice(-cap).map(m => ({ m, isGroup: true })),
     ];
     tagged.sort((a, b) => a.m.timestamp - b.m.timestamp);
@@ -54,9 +55,9 @@ export function buildMemberTimeline(opts: MemberTimelineOptions): string {
     return tagged
         .slice(-cap)
         .map(({ m, isGroup }) => {
-            const tag = isGroup ? '[群聊]' : '[私聊]';
+            const tag = isGroup ? '[群聊]' : m.type === 'group_topic_card' ? '[群聊摘要]' : m.metadata?.source === 'call' ? '[通话]' : '[私聊]';
             // 私聊行的"我"= 该成员本人；群聊行用真名，成员才能分清谁说的
-            const speaker = m.role === 'user' ? '用户' : (isGroup ? resolveSpeaker(m) : '我');
+            const speaker = m.role === 'system' ? '记录' : m.role === 'user' ? '用户' : (isGroup ? resolveSpeaker(m) : '我');
             const text = truncate(messageLogText(m, stickerName), LINE_MAX_CHARS);
             return `${tag}[${formatTime(m.timestamp)} · ${formatRelativeAge(m.timestamp)}] ${speaker}: ${text}`;
         })

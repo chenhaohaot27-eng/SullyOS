@@ -1,3 +1,4 @@
+import { stripObviousNarration } from './individualMemory';
 import { readReply, ReplyBoundaryError } from './replyBoundary';
 /**
  * applyAssistantPostProcessing — 抽自 hooks/useChatAI.ts 的 sendMessage 后处理管线
@@ -480,6 +481,7 @@ export async function applyAssistantPostProcessing(
         messageTimestamp,
     } = ctx;
     rawAiContent = readReply(rawAiContent);
+    rawAiContent = stripObviousNarration(rawAiContent, char.name);
     const { effectiveApi } = api;
     // 拟人打字延迟：流式预览已实时展示过气泡时（instantRender）跳过，避免二次慢放
     const typingPause = (ms: number): Promise<void> =>

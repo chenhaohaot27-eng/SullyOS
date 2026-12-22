@@ -1,3 +1,4 @@
+import { expiredBackups } from './streamBackup';
 /**
  * GitHub Releases Client for Cloud Backup
  *
@@ -273,7 +274,8 @@ export const ensureRepo = async (config: CloudBackupConfig): Promise<{ ok: boole
         const get = await ghRequest(config, `${API_HOST}/repos/${owner}/${repo}`, 'GET', {
             headers: authHeaders(token),
         });
-        if (get.status === 200) return { ok: true, message: '仓库已就绪' };
+        if (get.status === 200) return (await get.json())?.private === true
+            ? { ok: true, message: '私有仓库已就绪' } : { ok: false, message: '备份仓库必须为私有，已停止' };
         if (get.status !== 404) return { ok: false, message: `检查仓库失败 (${get.status})` };
 
         const create = await ghRequest(config, `${API_HOST}/user/repos`, 'POST', {
@@ -410,6 +412,8 @@ export const uploadBackup = async (
     if (!token || !owner) return { ok: false, message: '未连接 GitHub' };
 
     try {
+        const info = await ghRequest(config, `${API_HOST}/repos/${owner}/${repo}`, 'GET', { headers: authHeaders(token) });
+        if (info.status !== 200 || (await info.json())?.private !== true) return { ok: false, message: '无法确认仓库为私有，未上传备份' };
         onProgress?.(2);
         const ts = Date.now();
         const tag = `${TAG_PREFIX}${ts}`;
@@ -521,6 +525,7 @@ export const listBackups = async (config: CloudBackupConfig): Promise<CloudBacku
                 // restore from a half-uploaded set.
                 if (group.parts.length !== group.total) continue;
                 group.parts.sort((a, b) => a.idx - b.idx);
+                if (group.parts.some((part, i) => part.idx !== i + 1 || !(part.asset.size > 0))) continue;
                 const totalSize = group.parts.reduce((s, p) => s + (p.asset.size || 0), 0);
                 const ids = group.parts.map(p => p.asset.id).join(',');
                 const lastModified = group.parts[group.parts.length - 1].asset.updated_at || rel.created_at || '';
@@ -648,9 +653,14 @@ export const deleteBackup = async (
             });
             if (meta.status === 200) {
                 const data = await meta.json();
-                tagName = data.tag_name || null;
+                const expected = (file.href.split(':')[1] || '').split(',').sort().join(',');
+                const actual = (data.assets || []).map((a: any) => String(a.id)).sort().join(',');
+                if (!/^sully-backup-\d{13}$/.test(data.tag_name || '') || !expected || expected !== actual) return false;
+                tagName = data.tag_name;
+            } else {
+                return false;
             }
-        } catch { /* non-fatal */ }
+        } catch { return false; }
 
         const del = await ghRequest(config, `${API_HOST}/repos/${owner}/${repo}/releases/${releaseId}`, 'DELETE', {
             headers: authHeaders(token),
@@ -674,7 +684,7 @@ export const cleanupOldBackups = async (
     const files = await listBackups(config);
     if (files.length <= keepCount) return 0;
     let deleted = 0;
-    for (const file of files.slice(keepCount)) {
+    for (const file of expiredBackups(files, keepCount)) {
         if (await deleteBackup(config, file)) deleted++;
     }
     return deleted;

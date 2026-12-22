@@ -13,7 +13,7 @@ import { migrateSharkpanAssets } from '../utils/sharkpanAssetMigration';
 import { stripCompanionChatStyleResidue } from '../utils/companionThemeIsolation';
 import { SULLY_DEFAULT_AVATAR_URL, shouldMigrateSullyAvatar } from '../utils/sullyAvatar';
 import { exportStoryTheaterAppearanceSetting, restoreStoryTheaterAppearanceSetting } from '../utils/storyTheaterBackup';
-import { createV2ArrayFieldWriter, writeV2Backup, assembleV2Backup, type BackupManifest, type ZipFileWriter, type ZipFileReader } from '../utils/backupFormat';
+import { createV2ArrayFieldWriter, writeV2Backup, assembleV2Backup, type BackupManifest } from '../utils/backupFormat';
 import { encodeVectorsForBackup, encodeVectorsForBackupChunked } from '../utils/memoryPalace/db';
 import { ProactiveChat } from '../utils/proactiveChat';
 import { VRScheduler, type VRSessionOutcome } from '../utils/vrWorld/scheduler';
@@ -35,6 +35,7 @@ import { INSTALLED_APPS, HIDDEN_APP_NAMES } from '../constants';
 import { isAnalyticsRequestUrl, trackEvent, trackDataScaleOnce, trackCurrentAppearanceOnce, trackCurrentCharSettingsOnce, trackCurrentFeaturesOnce } from '../utils/analytics';
 import { collectAppearance, collectCharSettings, collectDataScale, collectFeatureFlagsAsync } from '../utils/analyticsSnapshot';
 import { normalizeApiConfig, normalizeApiPreset } from '../utils/apiConfigNormalize';
+import { extraBackupFields, openBackupZip, releaseBackup, openBackupReader } from '../utils/streamBackup';
 import { markBackupDone } from '../utils/backupReminder';
 import { normalizeCharacterImpression, normalizeCharacterDefaults } from '../utils/impression';
 import { normalizeModelIds } from '../utils/modelList';
@@ -2974,9 +2975,10 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const cloudBackupToWebDAV = async (mode: 'text_only' | 'media_only' | 'full') => {
       const { uploadBackup, cleanupOldBackups } = await loadBackupProvider();
+      let staged: Blob | undefined;
       try {
           setSysOperation({ status: 'processing', message: '正在打包备份数据...', progress: 0 });
-          const blob = await exportSystem(mode);
+          const blob = staged = await exportSystem(mode);
 
           setSysOperation({ status: 'processing', message: '正在上传到云端...', progress: 50 });
           const filename = `Sully_Backup_${mode}_${Date.now()}.zip`;
@@ -2988,6 +2990,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               throw new Error(result.message);
           }
 
+          if (mode !== 'media_only') markBackupDone();
           // Update last backup time
           updateCloudBackupConfig({ lastBackupTime: Date.now(), lastBackupSize: blob.size });
 
@@ -3011,7 +3014,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               result: '失败',
           });
           throw e;
-      }
+      } finally { releaseBackup(staged); }
   };
 
   const cloudRestoreFromWebDAV = async (file: CloudBackupFile) => {
@@ -3717,18 +3720,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   // --- MODIFIED EXPORT SYSTEM WITH SEPARATED ASSETS ZIP ---
   const exportSystem = async (mode: 'text_only' | 'media_only' | 'full'): Promise<Blob> => {
+      let staging: Awaited<ReturnType<typeof openBackupZip>> | undefined;
       try {
           setSysOperation({ status: 'processing', message: '正在初始化打包引擎...', progress: 0 });
-          
-          const JSZip = await loadJSZip();
-          const zip = new JSZip();
-          const assetsFolder = zip.folder("assets");
+          const sink = staging = await openBackupZip();
+          const { zip } = sink;
           let assetCount = 0;
-
-          // Dedup table — same base64 payload reused across stores (角色头像在
-          // 多个 chat / handbook / room 里被嵌入) gets stored exactly once. Key
-          // is the base64 string itself, value is the assets/* path. For a
-          // heavy user with 50 chats sharing a 200KB avatar this trims ~10MB.
+          // Only deduplicate within the current page. A global Map would pin every data URL.
           const assetDedupMap = new Map<string, string>();
 
           // Strip Base64 Images (Recursive) - Used for Text Only Mode
@@ -3786,7 +3784,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   const filename = `asset_${Date.now()}_${assetCount++}.${ext}`;
                   const base64Data = value.split(',')[1];
                   // JPEG/PNG/WebP/GIF 本身已压缩，再跑 DEFLATE 只会浪费手机 CPU；直接存储。
-                  assetsFolder?.file(filename, base64Data, { base64: true, compression: 'STORE' });
+                  zip.file('assets/' + filename, base64Data, { base64: true, compression: 'STORE' });
                   const path = `assets/${filename}`;
                   assetDedupMap.set(value, path);
                   return path;
@@ -3821,6 +3819,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 1. Define Stores to Process based on Mode
           let storesToProcess: string[] = [];
           const allStores = [
+              ...Object.keys(extraBackupFields), 'player_wallet',
               // character_groups（角色分组定义）必须与 characters 同进退：
               // 角色身上的 groupId 指向这张表，漏导会让导入端全员回落「未分组」
               'characters', 'character_groups', 'messages', 'themes', 'emojis', 'emoji_categories', 'assets', 'gallery',
@@ -3859,7 +3858,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               storesToProcess = allStores.filter(s => s !== 'assets'); // Exclude raw assets store
           } else if (mode === 'media_only') {
               // media_only now includes themes/assets for complete media backup
-              storesToProcess = ['gallery', 'emojis', 'emoji_categories', 'journal_stickers', 'user_profile', 'characters', 'messages', 'themes', 'assets', 'bank_data',
+              storesToProcess = ['gift_records', 'gallery', 'emojis', 'emoji_categories', 'journal_stickers', 'user_profile', 'characters', 'messages', 'themes', 'assets', 'bank_data',
                   'pixel_home_assets', 'pixel_home_layouts', 'daily_schedule', 'cc_custom_parts'];
           }
 
@@ -3900,7 +3899,6 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               } : undefined,
               
               roomCustomAssets: (mode === 'text_only' || mode === 'media_only' || mode === 'full') ? (roomCustomAssets ? JSON.parse(roomCustomAssets) : []) : undefined,
-              mediaAssets: [], // Initialize mediaAssets array
 
               // Study Room settings (localStorage)
               studyApiConfig: (mode === 'text_only' || mode === 'full') ? (() => { try { const s = localStorage.getItem('study_api_config'); return s ? JSON.parse(s) : undefined; } catch { return undefined; } })() : undefined,
@@ -4111,24 +4109,12 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               'life_records', 'med_plans', 'life_record_settings'
           ]);
 
-          // Chunked processObject for large arrays — yields to main thread every 200 items
-          const processArrayChunked = async (arr: any[], fn: (item: any) => any, chunkSize = 200): Promise<any[]> => {
-              if (arr.length <= chunkSize) return arr.map(fn);
-              const result: any[] = [];
-              for (let i = 0; i < arr.length; i += chunkSize) {
-                  const chunk = arr.slice(i, i + chunkSize).map(fn);
-                  result.push(...chunk);
-                  if (i + chunkSize < arr.length) {
-                      await new Promise(r => setTimeout(r, 0));
-                  }
-              }
-              return result;
-          };
-
-          // 纯文字备份的低内存路径：store 通过单事务 IDB 游标逐条读取，剥图后立即序列化进 ZIP 分片，
-          // 不再 getAll 整表驻留。gallery/messages 中即使有大量 base64 图片，峰值也只是一条记录。
-          const textOnlyFieldByStore: Record<string, string> = {
-              characters: 'characters',
+          // All array fields share one v2 schema for both text and media exports.
+          const fieldByStore: Record<string, string> = {
+              ...extraBackupFields,
+              assets: 'assets',
+              gift_records: mode === 'media_only' ? 'giftImages' : 'gifts',
+              characters: mode === 'media_only' ? 'mediaAssets' : 'characters',
               character_groups: 'characterGroups',
               messages: 'messages',
               themes: 'customThemes',
@@ -4205,230 +4191,102 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               setSysOperation({
                   status: 'processing',
                   message: `正在打包: ${storeName} ...`,
-                  progress: (currentStep / totalSteps) * 100
+                  progress: Math.floor((currentStep / totalSteps) * 96)
               });
-
-              // 4500+ 条记忆若仍是早期 number[] 存储，getAll 会先在 JS 堆里膨胀成数百 MB。
-              // 两遍游标逐条扫描只常驻最终 Float32 紧凑 bin；格式仍是原来的单 bin + index。
-              if (storeName === 'memory_vectors' && mode === 'text_only') {
+              await sink.drain();
+              assetDedupMap.clear();
+              if (storeName === 'memory_vectors') {
                   vectorPayload = await encodeVectorsForBackupChunked(async (onBatch) => {
                       await DB.streamRawStoreData(storeName, item => onBatch([item]));
                   });
-                  await new Promise(resolve => setTimeout(resolve, 0));
                   continue;
               }
-
-              // 纯文字模式的普通数组 store：逐条剥图后立刻写分片。这里 continue 后不会再把
-              // processedData 挂到 backupData，因此已处理的整表不会一直留到最终压缩阶段。
-              const textOnlyField = mode === 'text_only' ? textOnlyFieldByStore[storeName] : undefined;
-              if (textOnlyField) {
-                  const writer = createV2ArrayFieldWriter(
-                      zip as unknown as ZipFileWriter,
-                      textOnlyField,
-                      {
-                          limits: textOnlyShardLimits,
-                          onYield: () => new Promise<void>(resolve => setTimeout(resolve, 0)),
-                      },
-                  );
-                  await DB.streamRawStoreData(storeName, (item) => {
-                      // characters 也走这条低内存旁路；必须在逐条写分片前规范化，
-                      // 否则 text_only 会绕过下面 getAll 分支，把旧部署的绝对样板房 URL 原样带走。
-                      if (storeName === 'characters') normalizeCharacterRoomAssetsInPlace(item);
-                      const processedItem = noImageStores.has(storeName) ? item : stripTextOnlyMedia(item);
-                      writer.appendSync([processedItem]);
+              const field = fieldByStore[storeName];
+              if (field) {
+                  const writer = createV2ArrayFieldWriter(zip, field, {
+                      limits: textOnlyShardLimits, onYield: sink.drain,
                   });
-                  prewrittenStores[textOnlyField] = await writer.finish();
-                  continue;
-              }
-
-              let rawData = await DB.getRawStoreData(storeName);
-              let processedData: any;
-
-              // Built-in room-template files belong to the app, not to the source deployment.
-              // Older builds stored their fully resolved origin in roomConfig; strip that origin
-              // from the export clone so restoring on another host/base path keeps every item.
-              if (storeName === 'characters' && Array.isArray(rawData)) {
-                  for (const character of rawData) normalizeCharacterRoomAssetsInPlace(character);
-              }
-
-              // 向量旁路：归一化拼 bin + 索引，不进 backupData（writeV2Backup 收尾落 zip）。直接跳过
-              // 下面的图片处理 / switch（向量无图、无 image base64）。
-              if (storeName === 'memory_vectors') {
-                  vectorPayload = encodeVectorsForBackup(Array.isArray(rawData) ? rawData : []);
-                  await new Promise(resolve => setTimeout(resolve, 10));
-                  continue;
-              }
-
-              // 这些 store 的图片可能存的是 blobref 令牌，媒体/全量模式下先解析回 data:image，
-              // 令后面的 data:→zip 抽取能认得：
-              //  · characters：小屋 roomConfig.wallImage/floorImage/items[].image、sprites.chibi
-              //    （media_only 的 roomItems/backgrounds 提取也依赖已还原成 data:）
-              //  · cc_custom_parts：捏人器自定义部件的 src / shadowSrc
-               //  - messages camera snapshot / gift_records imageRef (blobref -> data: -> zip assets)
-               if ((storeName === 'user_profile' || storeName === 'characters' || storeName === 'cc_custom_parts' || storeName === 'messages' || storeName === 'gift_records') && mode !== 'text_only' && Array.isArray(rawData)) {
-                  for (const c of rawData) await resolveBlobRefsDeep(c);
-              }
-
-              // --- MODE SPECIFIC FILTERING ---
-
-              if (storeName === 'assets' && Array.isArray(rawData)) {
-                  rawData = rawData.filter((asset: { id?: string } | null | undefined) => {
-                      if (!asset || typeof asset.id !== 'string') return true;
-                      return !isRedundantManagedAssetId(asset.id);
-                  });
-              }
-
-              // Fast path: stores with no image data skip expensive recursive traversal
-              // （memory_vectors 已在上面走二进制旁路 continue 掉，这里只剩其它无图 store）
-              if (noImageStores.has(storeName)) {
-                  processedData = rawData;
-              } else if (mode === 'text_only') {
-                  processedData = Array.isArray(rawData) && rawData.length > 200
-                      ? await processArrayChunked(rawData, stripTextOnlyMedia)
-                      : stripTextOnlyMedia(rawData);
-              } else {
-                  // Media & Theme Mode: Extract Images
-                  
-                  if (storeName === 'messages' && mode === 'media_only') {
-                      // Keep normal media messages plus lightweight call turns that own
-                      // a retained frame / [图片] marker. Import remains patch-mode.
-                      rawData = rawData.filter((m: Message) => (
-                          m.type === 'image'
-                          || m.type === 'emoji'
-                          || !!m.metadata?.cameraSnapshotRef
-                          || m.metadata?.cameraSnapshotExpired === true
-                      ));
-                  }
-
-                  if (storeName === 'characters' && mode === 'media_only') {
-                      // Character Logic: Export ONLY visual assets to mediaAssets array
-                      // Do not export the full character array to avoid overwriting text data on import
-                      const mediaList = rawData.map((c: CharacterProfile) => {
-                          const extracted = {
-                              charId: c.id,
-                              avatar: c.avatar,
-                              companionAvatar: c.companionAvatar,
-                              sprites: c.sprites,
-                              // Date app sprite data: skin sets carry alternate sprite maps,
-                              // and customDateSprites/activeSkinSetId are required to wire them up.
-                              dateSkinSets: c.dateSkinSets,
-                              activeSkinSetId: c.activeSkinSetId,
-                              customDateSprites: c.customDateSprites,
-                              spriteConfig: c.spriteConfig,
-                              roomItems: c.roomConfig?.items?.reduce((acc: any, item: any) => {
-                                  if (item.image && item.image.startsWith('data:')) {
-                                      acc[item.id] = item.image;
-                                  }
-                                  return acc;
-                              }, {}),
-                              backgrounds: {
-                                  chat: c.chatBackground,
-                                  date: c.dateBackground,
-                                  roomWall: c.roomConfig?.wallImage,
-                                  roomFloor: c.roomConfig?.floorImage
-                              }
-                          };
-                          return processObject(extracted);
+                  if (mode === 'text_only') {
+                      await DB.streamRawStoreData(storeName, item => {
+                          if (storeName === 'characters') normalizeCharacterRoomAssetsInPlace(item);
+                          writer.appendSync([noImageStores.has(storeName) ? item : stripTextOnlyMedia(item)]);
                       });
-                      backupData.mediaAssets = mediaList;
-                      continue; // Skip standard assignment
+                  } else {
+                      // Close each short read transaction before accessing blob_assets. Await ZIP writes
+                      // before the next page so a slow device cannot accumulate queued images.
+                      let seen = 0;
+                      await DB.getStoreDataChunked(storeName, async batch => {
+                          for (let item of batch) {
+                              if (storeName === 'assets' && typeof item?.id === 'string' && isRedundantManagedAssetId(item.id)) continue;
+                              if (mode === 'media_only' && storeName === 'messages' && item.type !== 'image' && item.type !== 'emoji'
+                                  && !item.metadata?.cameraSnapshotRef && !item.metadata?.cameraSnapshotExpired) continue;
+                              if (mode === 'media_only' && storeName === 'gift_records') {
+                                  if (!item.image?.imageRef) continue;
+                                  item = { id: item.id, eventKey: item.eventKey, imageRef: item.image.imageRef };
+                              }
+                              if (storeName === 'characters') normalizeCharacterRoomAssetsInPlace(item);
+                              if (!noImageStores.has(storeName)) await resolveBlobRefsDeep(item);
+                              if (mode === 'media_only' && storeName === 'characters') {
+                                  const c: CharacterProfile = item;
+                                  item = {
+                                      charId: c.id,
+                                      visualIdentity: c.visualIdentity,
+                                      avatar: c.avatar,
+                                      companionAvatar: c.companionAvatar,
+                                      sprites: c.sprites,
+                                      // Date app sprite data: skin sets carry alternate sprite maps,
+                                      // and customDateSprites/activeSkinSetId are required to wire them up.
+                                      dateSkinSets: c.dateSkinSets,
+                                      activeSkinSetId: c.activeSkinSetId,
+                                      customDateSprites: c.customDateSprites,
+                                      spriteConfig: c.spriteConfig,
+                                      roomItems: c.roomConfig?.items?.reduce((acc: any, item: any) => {
+                                          if (item.image && item.image.startsWith('data:')) {
+                                              acc[item.id] = item.image;
+                                          }
+                                          return acc;
+                                      }, {}),
+                                      backgrounds: {
+                                          chat: c.chatBackground,
+                                          date: c.dateBackground,
+                                          roomWall: c.roomConfig?.wallImage,
+                                          roomFloor: c.roomConfig?.floorImage
+                                      }
+                                  };
+                              }
+                              await writer.append([noImageStores.has(storeName) ? item : processObject(item)]);
+                          }
+                          await sink.drain();
+                          assetDedupMap.clear();
+                          seen += batch.length;
+                          if (seen % 64 === 0) setSysOperation(prev => ({ ...prev, message: '正在打包 ' + storeName + ' · ' + seen + ' 条' }));
+                      }, noImageStores.has(storeName) ? 128 : 4);
                   }
-
-                  processedData = Array.isArray(rawData) && rawData.length > 200
-                      ? await processArrayChunked(rawData, processObject)
-                      : processObject(rawData);
+                  prewrittenStores[field] = await writer.finish();
+                  continue;
               }
-
-              // Assign to Backup Data
-              switch(storeName) {
-                  case 'characters': if(mode !== 'media_only') backupData.characters = processedData; break;
-                  // 角色分组定义 —— 键名须与 importFullData 读取的字段（data.characterGroups）对齐
-                  case 'character_groups': backupData.characterGroups = processedData; break;
-                  case 'messages': backupData.messages = processedData; break;
-                  case 'themes': backupData.customThemes = processedData; break;
-                  case 'emojis': backupData.savedEmojis = processedData; break;
-                  case 'emoji_categories': backupData.emojiCategories = processedData; break;
-                  case 'assets': backupData.assets = processedData; break;
-                  case 'gallery': backupData.galleryImages = processedData; break;
-                  case 'user_profile': if (processedData[0]) backupData.userProfile = processedData[0]; break;
-                  case 'diaries': backupData.diaries = processedData; break;
-                  case 'tasks': backupData.tasks = processedData; break;
-                  case 'anniversaries': backupData.anniversaries = processedData; break;
-                  case 'room_todos': backupData.roomTodos = processedData; break;
-                  case 'room_notes': backupData.roomNotes = processedData; break;
-                  case 'groups': backupData.groups = processedData; break;
-                  case 'journal_stickers': backupData.savedJournalStickers = processedData; break;
-                  case 'social_posts': backupData.socialPosts = processedData; break;
-                  case 'courses': backupData.courses = processedData; break;
-                  case 'games': backupData.games = processedData; break;
-                  case 'worldbooks': backupData.worldbooks = processedData; break;
-                  case 'story_theaters': backupData.storyTheaters = processedData; break;
-                  case 'story_theater_presets': backupData.storyTheaterPresets = processedData; break;
-                  case 'story_theater_masks': backupData.storyTheaterMasks = processedData; break;
-                  case 'novels': backupData.novels = processedData; break;
-                  case 'songs': backupData.songs = processedData; break;
-                  case 'bank_transactions': backupData.bankTransactions = processedData; break;
+              // Only singleton stores use getAll.
+              const raw = await DB.getRawStoreData(storeName);
+              if (mode !== 'text_only') await resolveBlobRefsDeep(raw);
+              const records = mode === 'text_only' ? stripTextOnlyMedia(raw) : processObject(raw);
+              switch (storeName) {
+                  case 'user_profile': if (records[0]) backupData.userProfile = records[0]; break;
+                  case 'player_wallet': backupData.walletConfig = records[0]; break;
+                  case 'life_sim': backupData.lifeSimState = records[0] || null; break;
+                  case 'vr_music': backupData.vrMusicRoom = records[0]; break;
+                  case 'vr_guestbook': backupData.vrGuestbook = records[0]; break;
                   case 'bank_data': {
-                      if (Array.isArray(processedData)) {
-                          const mainState = processedData.find((d: any) => d.id === 'main_state');
-                          const dollhouseRecord = processedData.find((d: any) => d.id === 'dollhouse_state');
-                          backupData.bankState = mainState ? { ...mainState, id: undefined } : undefined;
-                          backupData.bankDollhouse = dollhouseRecord?.data || undefined;
-                      }
+                      const state = records.find((v: any) => v.id === 'main_state');
+                      backupData.bankState = state ? { ...state, id: undefined } : undefined;
+                      backupData.bankDollhouse = records.find((v: any) => v.id === 'dollhouse_state')?.data;
                       break;
                   }
-                  case 'xhs_activities': backupData.xhsActivities = processedData; break;
-                  case 'xhs_stock': backupData.xhsStockImages = processedData; break;
-                  case 'quizzes': backupData.quizSessions = processedData; break;
-                  case 'guidebook': backupData.guidebookSessions = processedData; break;
-                  case 'scheduled_messages': backupData.scheduledMessages = processedData; break;
-                  case 'life_sim': backupData.lifeSimState = Array.isArray(processedData) ? (processedData[0] || null) : (processedData || null); break;
-                  case 'handbook': backupData.handbooks = processedData; break;
-                  case 'trackers': backupData.trackers = processedData; break;
-                  case 'tracker_entries': backupData.trackerEntries = processedData; break;
-                  case 'life_records': backupData.lifeRecords = processedData; break;
-                  case 'med_plans': backupData.medPlans = processedData; break;
-                  case 'life_record_settings': backupData.lifeRecordSettings = processedData; break;
-                  case 'hotnews_snapshots': backupData.hotNewsSnapshots = processedData; break;
-                  case 'date_deletion_ledger': backupData.dateDeletionLedger = processedData; break;
-                  case 'memory_nodes': backupData.memoryNodes = processedData; break;
-                  // memory_vectors 走二进制旁路（上面已 continue），不在此 switch 落 backupData
-                  case 'memory_links': backupData.memoryLinks = processedData; break;
-                  case 'topic_boxes': backupData.topicBoxes = processedData; break;
-                  case 'anticipations': backupData.anticipations = processedData; break;
-                  case 'event_boxes': backupData.eventBoxes = processedData; break;
-                  case 'room_plates': backupData.roomPlates = processedData; break;
-                  case 'digest_reports': backupData.digestReports = processedData; break;
-                  case 'daily_schedule': backupData.dailySchedules = processedData; break;
-                  case 'memory_batches': backupData.memoryBatches = processedData; break;
-                  case 'pixel_home_assets': backupData.pixelHomeAssets = processedData; break;
-                  case 'pixel_home_layouts': backupData.pixelHomeLayouts = processedData; break;
-                  // 「彼方」虚拟世界 —— 键名须与 importFullData 读取的字段对齐
-                  case 'vr_novels': backupData.vrNovels = processedData; break;
-                  case 'vr_annotations': backupData.vrAnnotations = processedData; break;
-                  case 'cc_custom_parts': backupData.customCreatorParts = processedData; break;
-                  case 'vr_letters': backupData.vrLetters = processedData; break;
-                  case 'vr_settings': backupData.vrSettings = processedData; break;
-                  case 'vr_scripts': backupData.vrScripts = processedData; break;
-                  case 'vr_plays': backupData.vrStagedPlays = processedData; break;        // 角色演过的话剧
-                  case 'vr_presets': backupData.vrPresets = processedData; break;
-                  // 单例 store：导入端期望单个对象（取首条），非数组
-                  case 'vr_music': backupData.vrMusicRoom = Array.isArray(processedData) ? (processedData[0] || undefined) : (processedData || undefined); break;
-                  case 'vr_guestbook': backupData.vrGuestbook = Array.isArray(processedData) ? (processedData[0] || undefined) : (processedData || undefined); break;
-                  // 家园 —— 键名须与 importFullData 读取的字段（data.worlds / data.worldEpisodes）对齐
-                  case 'worlds': backupData.worlds = processedData; break;
-                  case 'world_episodes': backupData.worldEpisodes = processedData; break;
-                  case 'living_world': backupData.livingWorld = processedData; break;
-            // 礼物 —— 键名须与 importFullData 读取的字段（data.gifts）对齐
-            case 'gift_records': backupData.gifts = processedData; break;
+                  default: throw new Error('未登记备份字段：' + storeName);
               }
-
-              await new Promise(resolve => setTimeout(resolve, 10));
           }
-
-          // 进度条停在 70% 让用户看到接下来的"压缩中 X%"实际推进，而不是卡在 95% 干等。
-          // text_only 用 level 6；媒体/全量仍用 level 9，具体见 generateAsync 配置。
-          setSysOperation({ status: 'processing', message: '正在生成压缩包...', progress: 70 });
+          await sink.drain();
+          assetDedupMap.clear();
+          setSysOperation({ status: 'processing', message: '正在写入备份清单…', progress: 96 });
 
           // --- v2 分片序列化（替代老的单根 data.json）---
           // 不再把所有数据拼成一根 data.json：单根字符串逼近 ~512M 会确定性 RangeError。
@@ -4436,51 +4294,18 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 收尾写 manifest.json 当导入契约。导入端按 manifest 把各片拼回与这里完全相同的 data
           // 对象，喂给原封不动的 importFullData——还原语义（clear-and-add / merge / 单例 /
           // media_only 补丁……）不在这里重写。详见 utils/backupFormat.ts。
-          await writeV2Backup(
-              zip as unknown as ZipFileWriter,
-              backupData as Record<string, any>,
-              {
-                  mode,
-                  createdAt: Date.now(),
-                  assetCount,
-                  vectors: vectorPayload,
-                  prewrittenStores,
-                  onYield: () => new Promise<void>(r => setTimeout(r, 0)),
-              },
-          );
-
-          // 进度提示：每 ~5% 更新一次（避免高频 React 重渲染），同时让进度
-          // 条从 70% 平滑爬到 99%，用户能确切看到"在动"。
-          let lastReportedPercent = -10;
-          const content = await zip.generateAsync(
-              {
-                  type: "blob",
-                  streamFiles: true,
-                  compression: "DEFLATE",
-                  // 纯文字备份优先手机稳定性；6 级体积差很小，但比 9 级明显省时省内存。
-                  compressionOptions: { level: mode === 'text_only' ? 6 : 9 },
-              },
-              (metadata) => {
-                  const p = metadata.percent;
-                  if (p - lastReportedPercent >= 5 || p >= 99) {
-                      lastReportedPercent = p;
-                      setSysOperation({
-                          status: 'processing',
-                          message: `正在压缩备份数据 ${p.toFixed(0)}%...`,
-                          progress: Math.min(99, 70 + Math.floor(p * 0.29)),
-                      });
-                  }
-              }
-          );
-
+          await writeV2Backup(zip, backupData, {
+              mode, createdAt: Date.now(), assetCount, vectors: vectorPayload, prewrittenStores, onYield: sink.drain,
+          });
+          setSysOperation({ status: 'processing', message: '正在完成 ZIP 文件…', progress: 99 });
+          const content = await sink.finish();
           setSysOperation({ status: 'idle', message: '', progress: 100 });
-          // 备份成功 → 推进「该备份啦」提醒的计时（本地导出 / 云备份都走这里，一处覆盖两条路径）
-          markBackupDone();
           return content;
-
       } catch (e: any) {
+          await staging?.abort();
           console.error("Export Failed", e);
           setSysOperation({ status: 'idle', message: '', progress: 0 });
+          if (e?.name === 'QuotaExceededError') throw new Error('设备可用空间不足，未完成备份。请先导出文字，不要清除网页数据。');
           throw new Error("导出失败: " + e.message);
       }
   };
@@ -4540,11 +4365,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           });
       };
 
-      const countZipAssetFiles = (zip: JSZipLike) => {
-          const files = Object.values((zip as any).files || {}) as any[];
-          return files.filter(file => file && !file.dir && typeof file.name === 'string' && file.name.startsWith('assets/')).length;
-      };
-
+      let zip: Awaited<ReturnType<typeof openBackupReader>> | null = null;
       const estimateBase64Bytes = (base64: string) => {
           const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
           return Math.max(0, Math.floor(base64.length * 3 / 4) - padding);
@@ -4553,7 +4374,6 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       showImportProgress('parsing', '正在解析备份文件...', 1, { current: '解析备份文件', sourceSize });
       try {
           let data: FullBackupData;
-          let zip: JSZipLike | null = null;
 
           if (typeof fileOrJson === 'string') {
               data = JSON.parse(fileOrJson);
@@ -4566,10 +4386,9 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                       throw new Error("无效的文件格式，请上传 .zip 或 .json");
                   }
               } else {
-                  const JSZip = await loadJSZip();
-                  const loadedZip = await JSZip.loadAsync(fileOrJson);
+                  const loadedZip = await openBackupReader(fileOrJson);
                   zip = loadedZip;
-                  totalAssetFiles = countZipAssetFiles(loadedZip);
+                  totalAssetFiles = loadedZip.assetCount;
                   const manifestFile = loadedZip.file("manifest.json");
                   if (manifestFile) {
                       // v2：manifest 驱动的分片备份。assembleV2Backup 只读 zip、组装内存对象，
@@ -4580,8 +4399,11 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                       } catch {
                           throw new Error("损坏的备份包：manifest.json 解析失败");
                       }
+                      if (typeof manifest.assetCount === 'number' && totalAssetFiles !== manifest.assetCount) {
+                          throw new Error('备份素材数量与清单不一致，未写入数据');
+                      }
                       data = await assembleV2Backup(
-                          loadedZip as unknown as ZipFileReader,
+                          loadedZip,
                           manifest,
                           {
                               onYield: () => new Promise<void>(r => setTimeout(r, 0)),
@@ -4606,6 +4428,20 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 必须发生在 restoreAssetsInPlace / DB.importFullData 之前：不受支持的第三方
           // 备份一旦命中特征就整包拒绝，不能出现“导入了一半才报错”的状态。
           assertSupportedSullyBackup(data);
+          if (zip) {
+              await zip.verifyAssets(done => showImportProgress('parsing', '正在核对素材…',
+                  30 + Math.floor(5 * done / Math.max(1, totalAssetFiles)), { current: '核对素材', assetDone: done, assetTotal: totalAssetFiles }));
+              const pending: unknown[] = [data];
+              while (pending.length) {
+                  const value = pending.pop();
+                  if (typeof value === 'string' && /^assets\/asset_\d+_\d+\.[a-z0-9]+$/i.test(value) && !zip.file(value)) {
+                      throw new Error('缺失备份图片 ' + value + '，已在写入前停止');
+                  }
+                  if (value && typeof value === 'object' && !ArrayBuffer.isView(value)) {
+                      for (const child of Object.values(value)) pending.push(child);
+                  }
+              }
+          }
 
           const hadAssetStoreBackup = data.assets !== undefined;
           const hadCustomIconsBackup = data.customIcons !== undefined;
@@ -4973,7 +4809,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               error: msg,
           });
           throw new Error(`恢复失败: ${msg}`);
-      }
+      } finally { await zip?.close().catch(() => {}); }
   };
 
   const resetSystem = async () => { try { await DB.deleteDB(); localStorage.clear(); window.location.reload(); } catch (e) { console.error(e); addToast('重置失败，请手动清除浏览器数据', 'error'); } };

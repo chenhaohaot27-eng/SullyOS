@@ -49,15 +49,15 @@ describe('群公共话题盒批处理', () => {
         expect(text).not.toContain('消息1');
     });
 
-    it('内置总结提示词包含全体成员语义资料，不依赖私聊归档风格', () => {
+    it('公共摘要不读取任何成员的私人资料或记忆', () => {
         const chars: any[] = [
             { id: 'a', name: 'A', description: '冷静', systemPrompt: '说话简洁', worldview: '现代', writerPersona: '克制', refinedMemories: { core: '认识B' } },
             { id: 'b', name: 'B', description: '活泼', systemPrompt: '爱开玩笑', memories: [] },
         ];
         const prompt = buildGroupTopicPrompt(group, messages(2), chars, '用户');
         expect(prompt).toContain('全体成员资料');
-        expect(prompt).toContain('说话简洁');
-        expect(prompt).toContain('爱开玩笑');
+        expect(prompt).not.toContain('说话简洁');
+        expect(prompt).not.toContain('爱开玩笑');
         expect(prompt).toContain('客观视角');
     });
 });

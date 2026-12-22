@@ -27,6 +27,7 @@ import type { MusicCfg, Song, LyricLine, MusicPlaybackSnapshot, RecentTrackChang
 import { loadMusicCfgStandalone } from '../context/MusicContext';
 import { findPendingSharedSong, buildSharedSongContextBlock } from './musicContext';
 import { isPromptBuildSkipped, isSystemMessageMergeEnabled } from './devDebug';
+import { NORMAL_CHAT_STYLE, plainChat, personalContext, stripObviousNarration } from './individualMemory';
 import { mergeSystemMessages } from './systemMessageMerge';
 import { injectWorldbookDepthEntries, resolveWorldbookEntries } from './worldbook';
 import { getEffectiveMountedWorldbooks } from './groupWorldbooks';
@@ -237,9 +238,15 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         input.categories,
         char.id,
     );
-    const rawRecentMsgsHint = input.recentMsgsHint ?? historyMsgs;
+    const asChat = (rows: Message[]) => rows.filter(plainChat).map(m => {
+        if (m.role !== 'assistant' || m.type !== 'text') return m;
+        const content = stripObviousNarration(m.content, char.name);
+        return content === m.content ? m : { ...m, content };
+    });
+    const chatHistory = asChat(historyMsgs);
+    const rawRecentMsgsHint = asChat(input.recentMsgsHint ?? historyMsgs);
     const useVisionDescriptions = input.visionApiConfig?.enabled === true;
-    let historyMsgsForPrompt = historyMsgs;
+    let historyMsgsForPrompt = chatHistory;
     let recentMsgsHint = rawRecentMsgsHint;
 
     if (useVisionDescriptions) {
@@ -247,13 +254,13 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         // 再把写回 metadata 的新快照映射回两套窗口，避免同一轮的 system/history 各跑一次识图。
         const uniqueMessages = new Map<number, Message>();
         for (const message of rawRecentMsgsHint) uniqueMessages.set(message.id, message);
-        for (const message of historyMsgs) uniqueMessages.set(message.id, message);
+        for (const message of chatHistory) uniqueMessages.set(message.id, message);
         const prepared = await materializeVisionDescriptions(
             [...uniqueMessages.values()],
             input.visionApiConfig,
         );
         const preparedById = new Map(prepared.map(message => [message.id, message]));
-        historyMsgsForPrompt = historyMsgs.map(message => preparedById.get(message.id) || message);
+        historyMsgsForPrompt = chatHistory.map(message => preparedById.get(message.id) || message);
         recentMsgsHint = rawRecentMsgsHint.map(message => preparedById.get(message.id) || message);
     }
 
@@ -311,10 +318,8 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // volatileTail → 历史消息之后的 system（时间/召回/buff/日程/音乐等实时状态 + 点单类模式块）；
     // recencyTail（总纲+「回到你自己」钢印）最后拼进 volatileTail 末尾，保证它是模型
     // 开口前读到的最后内容 —— 双语/HTML/思考链等格式块都只能拼在 stable 里、排它前面。
-    // UI 为了不把通话/见面/剧情正文画进 ChatApp，会把这些 source 从 React state 过滤掉；
-    // 但主 API 的 historyMsgsForPrompt 来自完整 DB，仍然会看到它们。模式切换必须以 API
-    // 真正要发送的历史为准，否则模型会收到特殊模式正文，却收不到「切回聊天格式」的提示。
-    const returningFromMode = detectChatModeTransition(historyMsgsForPrompt);
+    // Only detect transitions on original rows. No story or meeting prose goes to the chat model.
+    const returningFromMode = detectChatModeTransition(historyMsgs);
     // ── Hotfix Phase1：高成本自主行为机会窗口（0 额外 Chat 调用）──
     // 只在正常对话那次 completion 评估并注入；timelyByWorker（worker 生成）与
     // 显式 disable 的特殊调用（外卖回应等）维持现状（legacy），不注入机会提示。
@@ -495,7 +500,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // ── 10. recency 钢印归位 + 组装 fullMessages ─────────
     // 「关于对方的表达」+「回到你自己」必须是易变尾段的最后内容：修复旧版把双语/HTML/
     // 思考链/点单块拼在钢印之后、模型开口前最后读到的是格式说明书的问题。
-    volatileTail += parts.recencyTail;
+    const recallTopic = chatHistory.filter(m => m.type === 'text').slice(-3).map(m => m.content).join(' ');
+    volatileTail += await personalContext(char.id, recallTopic, {
+        includeDates: true,
+        sinceId: (char.contextRangePolicyVersion || 0) >= 1 ? char.contextUserStartMessageId : char.hideBeforeMessageId,
+    }).catch(() => '');
+    volatileTail += parts.recencyTail + NORMAL_CHAT_STYLE;
 
     // 结构：[稳定 system] + [历史消息] + [易变状态 system] (+ 末尾 reminder)。
     // 稳定前缀不再包含分钟级时间戳等易变内容 → 支持前缀缓存的中转能跨轮命中；

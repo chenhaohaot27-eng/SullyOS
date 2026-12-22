@@ -36,7 +36,6 @@ import {
     limitStoryHistoryByCharBudget,
     makeStoryTheaterId,
     makeStoryTheaterFileName,
-    memoryTimestampForCharacter,
     parseStoryDisplayBlocks,
     REAL_COMPANION_MEMORY_GUARD,
     RELATIONSHIP_TEXTURE_GUIDE,
@@ -44,7 +43,6 @@ import {
     resolveStoryPresetDocument,
     selectStoryArchiveBatch,
     STORY_PLAYER_AGENCY_GUARD,
-    storyTheaterMemoryRecipientIds,
     storyTheaterThreadId,
     type StoryAffinityInput,
 } from '../../../utils/storyTheater';
@@ -53,8 +51,9 @@ import {
     processMessageRange,
     retrieveMemories,
 } from '../../../utils/memoryPalace/pipeline';
-import { processNewMessagesWithAutoArchive } from '../../../utils/memoryPalace/autoArchive';
-import { incrementDigestRound, runCognitiveDigestion } from '../../../utils/memoryPalace';
+import { personalContext, memoryInstruction, splitExperience } from '../../../utils/individualMemory';
+import { isTokenmarketGemini } from '../../../utils/tokenmarketSignatureRecovery';
+import PersonalNotesEditor from './PersonalNotesEditor';
 import StoryQuickPresetPanel from './StoryQuickPresetPanel';
 import { StoryAppearanceButton, useStoryTextPresentation } from './StoryTheaterTheme';
 import ImmersiveStoryText from './ImmersiveStoryText';
@@ -276,13 +275,9 @@ const StoryOutput: React.FC<{ content: string; onChoose?: (text: string) => void
 };
 
 const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, onEdit, onOpenVectorMemory, onEntryChange }) => {
-    const { characters, userProfile, apiConfig, memoryPalaceConfig, remoteVectorConfig, updateCharacter, addToast } = useOS();
+    const { characters, userProfile, apiConfig, memoryPalaceConfig, remoteVectorConfig, addToast } = useOS();
     const threadId = storyTheaterThreadId(entry.id);
     const actors = useMemo(() => characters.filter(char => entry.characterIds.includes(char.id)), [characters, entry.characterIds]);
-    const memoryActors = useMemo(() => {
-        const recipientIds = new Set(storyTheaterMemoryRecipientIds(entry));
-        return characters.filter(char => recipientIds.has(char.id));
-    }, [characters, entry]);
     const mask = useMemo(() => resolveStoryTheaterMask(entry.mask, userProfile, characters, masks), [characters, entry.mask, masks, userProfile]);
     const youLabel = mask.selection.type === 'user' ? '你' : `你（${mask.name}）`;
     const promptIdentityName = mask.name.trim() && mask.name.trim() !== '你' ? mask.name.trim() : '当前用户侧角色';
@@ -326,6 +321,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
         setShowSceneCamera(true);
     };
     const [rerollingId, setRerollingId] = useState<number | null>(null);
+    const [notesMessage, setNotesMessage] = useState<Message | null>(null);
     const [messageMenu, setMessageMenu] = useState<Message | null>(null);
     const [editingMessage, setEditingMessage] = useState<Message | null>(null);
     const [deletingMessage, setDeletingMessage] = useState<Message | null>(null);
@@ -406,11 +402,11 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
         if (!editingMessage || !editDraft.trim() || mutatingMessage) return;
         setMutatingMessage(true);
         try {
-            await Promise.all(relatedMessageIds(editingMessage).map(id => DB.updateMessage(id, editDraft.trim())));
+            await DB.updateMessage(editingMessage.id, editDraft.trim());
             await loadMessages();
             setEditingMessage(null);
             setEditDraft('');
-            addToast(entry.writesToCharacterMemory ? '这一层和角色侧镜像记忆已同步修改' : '这一层已修改', 'success');
+            addToast('已修改，旧个人记录已失效，可长按重新补录', 'success');
         } catch (error: any) {
             addToast(`修改失败：${error?.message || error}`, 'error');
         } finally {
@@ -424,7 +420,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
             await DB.deleteMessages(relatedMessageIds(deletingMessage));
             await loadMessages();
             setDeletingMessage(null);
-            addToast(entry.writesToCharacterMemory ? '这一层和角色侧镜像记忆已同步删除' : '这一层已删除', 'success');
+            addToast(entry.writesToCharacterMemory ? '这一层和个人记录已同步删除' : '这一层已删除', 'success');
         } catch (error: any) {
             addToast(`删除失败：${error?.message || error}`, 'error');
         } finally {
@@ -503,31 +499,19 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
         return content;
     }, [apiConfig]);
 
-    const saveCentralAndMirrors = useCallback(async (role: 'user' | 'assistant', content: string, centralMetadata: Record<string, unknown> = {}): Promise<number> => {
+    const saveStoryLayer = useCallback(async (role: 'user' | 'assistant', content: string, centralMetadata: Record<string, unknown> = {}): Promise<number> => {
         const now = Date.now();
         const centralId = await DB.saveMessage({ charId: threadId, role, type: 'text', content, timestamp: now, metadata: { source: 'story_theater', theaterId: entry.id, ...centralMetadata } });
-        if (!entry.writesToCharacterMemory) return centralId;
-        const theaterMirrorIds: Record<string, number> = {};
-        for (const actor of memoryActors) {
-            theaterMirrorIds[actor.id] = await DB.saveMessage({
-                charId: actor.id,
-                role,
-                type: 'text',
-                content,
-                timestamp: memoryTimestampForCharacter(entry, actor.id, now),
-                metadata: { source: 'story_theater_memory', theaterId: entry.id, theaterTitle: entry.title, theaterCentralId: centralId },
-            });
-        }
-        await DB.updateMessageMetadata(centralId, previous => ({ ...previous, theaterMirrorIds }));
         return centralId;
-    }, [entry, memoryActors, threadId]);
+    }, [entry.id, threadId]);
 
-    const buildActorContexts = useCallback(async (query: string): Promise<string> => {
+    const buildActorContexts = useCallback(async (query: string, excludeId?: number): Promise<string> => {
         const allBookIds = new Set(actors.flatMap(actor => (actor.mountedWorldbooks || []).map(book => book.id)));
         const blocks: string[] = [];
         for (const actor of actors) {
+            const notes = await personalContext(actor.id, query, { story: entry, excludeId, includeGroups: true }).catch(() => '');
             if (!entry.carryCharacterMemory) {
-                blocks.push(buildBareTheaterActorContext(actor));
+                blocks.push(buildBareTheaterActorContext(actor) + notes);
                 continue;
             }
             const limit = Math.max(0, Math.min(500, entry.characterContextLimits[actor.id] ?? 100));
@@ -544,10 +528,10 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
                 skipWorldbookIds: allBookIds,
                 headerOverride: `[剧情角色：${actor.name}]`,
             }, { skipTimeAwareness: true });
-            blocks.push(`${core}\n${formatActorRecentMessages(actor, recent, userProfile.name, mask.name)}`.trim());
+            blocks.push(`${core}${notes}\n${formatActorRecentMessages(actor, recent, userProfile.name, mask.name)}`.trim());
         }
         return blocks.join('\n\n---\n\n');
-    }, [actors, entry.carryCharacterMemory, entry.characterContextLimits, mask.name, memoryPalaceConfig.embedding, remoteVectorConfig, userProfile]);
+    }, [actors, entry, mask.name, memoryPalaceConfig.embedding, remoteVectorConfig, userProfile]);
 
     const buildMaskMemoryContext = useCallback(async (query: string): Promise<string> => {
         if (!entry.carryCharacterMemory || !mask.characterId) return '';
@@ -579,28 +563,6 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
         if (!embedding?.baseUrl || !embedding?.apiKey) return '（本剧情存在向量归档，但当前没有可用的向量记忆配置。）';
         return retrieveMemories(recent, threadId, embedding, undefined, 'emotional', 0.3, query, mask.name, remoteVectorConfig, activeEntry.title);
     }, [entry, mask.name, memoryPalaceConfig.embedding, remoteVectorConfig, threadId]);
-
-    const applyActorMemoryPipeline = useCallback(async () => {
-        if (!entry.writesToCharacterMemory) return;
-        const embedding = memoryPalaceConfig.embedding;
-        const light = memoryPalaceConfig.lightLLM?.baseUrl ? memoryPalaceConfig.lightLLM : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
-        if (!embedding?.baseUrl || !embedding?.apiKey || !light.baseUrl) return;
-        for (const actor of memoryActors) {
-            if (!actor.memoryPalaceEnabled) continue;
-            try {
-                setMemoryStatus(`${actor.name}正在整理这段相处……`);
-                const recent = await DB.getRecentMessagesByCharId(actor.id, 50);
-                await processNewMessagesWithAutoArchive(recent, actor.id, actor.name, embedding, light, mask.name, false, setMemoryStatus);
-                if (incrementDigestRound(actor.id)) {
-                    await runCognitiveDigestion(actor.id, actor.name, [actor.systemPrompt, actor.worldview].filter(Boolean).join('\n'), light, false, mask.name, embedding);
-                }
-            } catch (error: any) {
-                console.warn('[StoryTheater] actor memory pipeline failed', actor.id, error?.message || error);
-            }
-        }
-        setMemoryStatus('');
-        await loadMessages();
-    }, [apiConfig, characters, entry.writesToCharacterMemory, loadMessages, mask.name, memoryActors, memoryPalaceConfig, updateCharacter]);
 
     const archiveIfNeeded = useCallback(async (): Promise<StoryTheaterEntry | null> => {
         if (entry.writesToCharacterMemory || archiveLock.current) return null;
@@ -695,7 +657,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
                     ? 0
                     : retry
                         ? latest.id
-                        : await saveCentralAndMirrors('user', text, affinityInputs.length > 0 ? { theaterAffinityInputs: affinityInputs } : {});
+                        : await saveStoryLayer('user', text, affinityInputs.length > 0 ? { theaterAffinityInputs: affinityInputs } : {});
             if (!isReroll && !assistantOpening) await loadMessages();
 
             // 归档不能只放在成功生成之后：一旦会话已经碰到上游上下文上限，正文永远生成
@@ -708,7 +670,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
             const history = current.filter(message => message.id !== userMessageId && message.id !== rerollTarget?.id);
             const visibleHistory = history.filter(message => !mirrorArchived(message, promptEntry));
             const [actorContext, maskMemoryContext, vectorRecall] = await Promise.all([
-                buildActorContexts(text),
+                buildActorContexts(text, rerollTarget?.id),
                 buildMaskMemoryContext(text),
                 independentRecall(text, visibleHistory.slice(-8), promptEntry),
             ]);
@@ -754,6 +716,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
                 // 见面入口、聊天邀请 (meetStoryLaunch) 进入的剧情全部经过同一组装点。
                 { role: 'system' as const, content: STORY_PLAYER_AGENCY_GUARD },
                 { role: 'system' as const, content: identityGuard },
+                { role: 'system' as const, content: memoryInstruction(actors) },
             ];
             // Gemini Native 不接受以 assistant/model 结尾的请求：不能把原生 assistant
             // prefill 直接当成“续写起点”。因此 Native 一律走既有 400 兼容路径
@@ -761,6 +724,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
             // system 约束，最终消息保持 user；返回正文缺前缀时仍由下方本地补齐，
             // “续写/剧情正文”的语义与 OpenAI 路径一致。
             const forceUserLast = promptEntry.forceUserLastMessage === true
+                || isTokenmarketGemini(apiConfig)
                 || normalizeChatApiFormat(apiConfig.apiFormat) === 'gemini-native';
             const payload = appendStoryUserTurn(payloadBeforeTurn, modelInput, compiled.assistantPrefill, forceUserLast);
             let promptTokenCount = estimateStoryTokens(payload.map(message => `${message.role}\n${message.content}`).join('\n'));
@@ -774,22 +738,22 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
                 setContextTokensExact(true);
             });
             const prefill = compiled.assistantPrefill?.content || '';
-            const content = prefill && !generated.startsWith(prefill) ? `${prefill}${generated}` : generated;
-            if (isReroll && rerollTarget) {
-                const mirrorIds = Object.values((rerollTarget.metadata?.theaterMirrorIds || {}) as Record<string, number>).map(Number).filter(Boolean);
-                await DB.deleteMessages([rerollTarget.id, ...mirrorIds]);
-            }
-            await saveCentralAndMirrors('assistant', content, {
+            const expanded = prefill && !generated.startsWith(prefill) ? `${prefill}${generated}` : generated;
+            const { content, notes, complete } = splitExperience(expanded, actors);
+            if (!content || content === prefill) throw new Error('没有收到剧情正文，已保留原楼层');
+            await saveStoryLayer('assistant', content, {
+                personalNotes: notes,
                 theaterPromptTokens: promptTokenCount,
                 theaterPromptTokensExact: promptTokenCountExact,
                 ...(affinityInputs.length > 0 ? { theaterAffinityInputs: affinityInputs } : {}),
             });
+            if (isReroll && rerollTarget) await DB.deleteMessages(relatedMessageIds(rerollTarget));
+            if (!complete) addToast('正文已保存。缺少个人记录，可长按楼层补录', 'info');
             setInput('');
             setAffinityDrafts({});
             setShowAffinityInput(false);
             await loadMessages();
-            if (entry.writesToCharacterMemory) void applyActorMemoryPipeline();
-            else void archiveIfNeeded();
+            if (!entry.writesToCharacterMemory) void archiveIfNeeded();
         } catch (error: any) {
             console.error('[StoryTheater] send failed', error);
             const message = String(error?.message || error);
@@ -804,7 +768,7 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
             setSending(false);
             setRerollingId(null);
         }
-    }, [actors, addToast, affinityDrafts, affinityEnabled, apiConfig, applyActorMemoryPipeline, archiveIfNeeded, buildActorContexts, buildMaskMemoryContext, callCompletion, effectivePreset, entry, independentRecall, input, loadMessages, mask, promptIdentityName, saveCentralAndMirrors, selectedBooks, threadId]);
+    }, [actors, relatedMessageIds, addToast, affinityDrafts, affinityEnabled, apiConfig, archiveIfNeeded, buildActorContexts, buildMaskMemoryContext, callCompletion, effectivePreset, entry, independentRecall, input, loadMessages, mask, promptIdentityName, saveStoryLayer, selectedBooks, threadId]);
 
     const archivedCount = messages.filter(message => mirrorArchived(message, entry)).length;
     const pendingRetryInput = getPendingStoryRetryInput(messages);
@@ -837,10 +801,10 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
                 </summary>
                 <div className='mx-5 mb-3 pt-3 border-t border-slate-200 grid grid-cols-2 gap-x-6 gap-y-3 text-[10px]'>
                     <div><span className='block text-[8px] font-bold text-slate-400'>你</span><span className='block mt-1 truncate text-slate-600'>{mask.selection.type === 'user' ? '本人' : mask.name}</span></div>
-                    <div><span className='block text-[8px] font-bold text-slate-400'>记忆方式</span><span className='block mt-1 truncate text-slate-600'>{entry.writesToCharacterMemory ? '写入角色记忆' : entry.archiveStrategy === 'summary' ? '独立事件盒' : '独立向量分区'}</span></div>
+                    <div><span className='block text-[8px] font-bold text-slate-400'>记忆方式</span><span className='block mt-1 truncate text-slate-600'>{entry.writesToCharacterMemory ? '分角色记忆' : entry.archiveStrategy === 'summary' ? '独立事件盒' : '独立向量分区'}</span></div>
                     <div><span className='block text-[8px] font-bold text-slate-400'>结尾模块</span><span className='block mt-1 truncate text-slate-600'>{activeMiniTheater?.name || '未启用小剧场'}</span></div>
                     <div><span className='block text-[8px] font-bold text-slate-400'>完整上下文</span><span className='block mt-1 truncate text-slate-600'>{displayedTokenInfo.count > 0 ? `${sending ? '本轮' : '上轮'}${displayedTokenInfo.exact ? '使用' : '估算'} ${displayedTokenInfo.count.toLocaleString()} tokens` : '推进时统计全部内容'}</span></div>
-                    <div><span className='block text-[8px] font-bold text-slate-400'>API 兼容</span><span className={`block mt-1 truncate ${entry.forceUserLastMessage ? 'font-semibold text-amber-700' : 'text-slate-600'}`}>{entry.forceUserLastMessage ? '400 兼容模式' : '原生预填（推荐）'}</span></div>
+                    <div><span className='block text-[8px] font-bold text-slate-400'>API 兼容</span><span className={`block mt-1 truncate ${entry.forceUserLastMessage ? 'font-semibold text-amber-700' : 'text-slate-600'}`}>{isTokenmarketGemini(apiConfig) ? '词元 3.8 兼容' : entry.forceUserLastMessage ? '400 兼容模式' : '原生预填（推荐）'}</span></div>
                 </div>
             </details>
         </header>
@@ -936,11 +900,13 @@ const StoryTheaterSession: React.FC<Props> = ({ entry, preset, masks, onBack, on
             onReset={async () => { await onEntryChange({ ...entry, presetOverride: undefined, updatedAt: Date.now() }); addToast('已恢复本剧情的原预设', 'info'); }}
             onClose={() => setShowQuickPreset(false)}
         />}
+        {notesMessage && <PersonalNotesEditor entry={entry} message={notesMessage} actors={actors} close={() => setNotesMessage(null)} saved={loadMessages} />}
         {messageMenu && <div className='fixed inset-0 z-[70] flex items-end bg-slate-900/25' onClick={() => setMessageMenu(null)}>
             <div className='story-safe-sheet w-full rounded-t-3xl bg-stone-100 px-5 pt-4 shadow-2xl' onClick={event => event.stopPropagation()}>
                 <div className='mx-auto mb-4 h-1 w-9 rounded-full bg-slate-300' />
                 <div className='flex items-start justify-between gap-4'><div><div className='text-[9px] tracking-[.18em] font-bold text-violet-500'>{messageMenu.role === 'user' ? '你的推进' : '剧场正文'}</div><p className='mt-1 max-w-[75vw] truncate text-xs text-slate-500'>{messageMenu.content.replace(/<[^>]+>/g, ' ').trim()}</p></div><button onClick={() => setMessageMenu(null)} className='w-8 h-8 rounded-full grid place-items-center text-slate-400'><X size={16} /></button></div>
-                <div className='mt-5 divide-y divide-slate-200 border-y border-slate-200'><button onClick={() => { setEditingMessage(messageMenu); setEditDraft(messageMenu.content); setMessageMenu(null); }} className='w-full py-4 flex items-center gap-3 text-left'><PencilSimple size={17} className='text-violet-600' /><span><strong className='block text-xs text-slate-700'>编辑这一层</strong><span className='block mt-0.5 text-[9px] text-slate-400'>{entry.writesToCharacterMemory ? '同步修改每位角色收到的镜像内容' : '只修改本剧情沙盒'}</span></span></button><button onClick={() => { setDeletingMessage(messageMenu); setMessageMenu(null); }} className='w-full py-4 flex items-center gap-3 text-left'><Trash size={17} className='text-rose-500' /><span><strong className='block text-xs text-rose-600'>删除这一层</strong><span className='block mt-0.5 text-[9px] text-slate-400'>不会自动删除相邻的推进或正文</span></span></button></div>
+                <button onClick={() => { setNotesMessage(messageMenu); setMessageMenu(null); }} className='w-full text-left mt-4 p-3 rounded-2xl bg-violet-100 text-violet-800 text-xs font-bold'>个人记忆 · 查看、补录与同步（{messageMenu.metadata?.personalNotes?.length || 0}）</button>
+                <div className='mt-5 divide-y divide-slate-200 border-y border-slate-200'><button onClick={() => { setEditingMessage(messageMenu); setEditDraft(messageMenu.content); setMessageMenu(null); }} className='w-full py-4 flex items-center gap-3 text-left'><PencilSimple size={17} className='text-violet-600' /><span><strong className='block text-xs text-slate-700'>编辑这一层</strong><span className='block mt-0.5 text-[9px] text-slate-400'>{'修改原文会清除本层个人记录，之后可重新补录'}</span></span></button><button onClick={() => { setDeletingMessage(messageMenu); setMessageMenu(null); }} className='w-full py-4 flex items-center gap-3 text-left'><Trash size={17} className='text-rose-500' /><span><strong className='block text-xs text-rose-600'>删除这一层</strong><span className='block mt-0.5 text-[9px] text-slate-400'>不会自动删除相邻的推进或正文</span></span></button></div>
             </div>
         </div>}
         {editingMessage && <VisualViewportFixedLayer zIndex={75} className='flex items-end overflow-y-auto overscroll-contain bg-slate-900/30' onClick={() => !mutatingMessage && setEditingMessage(null)}>

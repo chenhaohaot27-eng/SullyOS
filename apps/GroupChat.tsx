@@ -4,7 +4,9 @@ import { createPortal } from 'react-dom';
 import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
 import { Message, GroupProfile, CharacterProfile, MessageType, ChatTheme, BubbleStyle, EmojiCategory, GroupAutonomyLevel } from '../types';
-import { safeResponseJson } from '../utils/safeApi';
+import { completeChat } from '../utils/chatCompletionClient';
+import { canReadGroup, publicToAll, personalContext, nextSpeaker, publicCast, NORMAL_CHAT_STYLE } from '../utils/individualMemory';
+import { fitTopicBatch } from '../utils/groupChat/topicBoxes';
 import Modal from '../components/os/Modal';
 import { ContextBuilder } from '../utils/context';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
@@ -679,7 +681,7 @@ const GroupChat: React.FC = () => {
     const [tempGroupName, setTempGroupName] = useState('');
     const [tempPrivateContextCap, setTempPrivateContextCap] = useState<number>(80);
     const [tempMemberTimelineCap, setTempMemberTimelineCap] = useState<number>(DEFAULT_MEMBER_TIMELINE_CAP);
-    const [tempReplyMode, setTempReplyMode] = useState<'director' | 'roundRobin'>('director');
+    const [tempReplyMode, setTempReplyMode] = useState<'director' | 'roundRobin' | 'single'>('single');
     const [tempMemberBubbleIndependent, setTempMemberBubbleIndependent] = useState(false);
     const [tempUserBubbleThemeId, setTempUserBubbleThemeId] = useState<string>('');
     // 群自主活跃（B 类）：设置面板暂存值
@@ -1241,7 +1243,7 @@ const GroupChat: React.FC = () => {
         setTempGroupName(activeGroup?.name || '');
         setTempPrivateContextCap(activeGroup?.privateContextCap ?? 80);
         setTempMemberTimelineCap(activeGroup?.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP);
-        setTempReplyMode(activeGroup?.replyMode ?? 'director');
+        setTempReplyMode(activeGroup?.replyMode ?? 'single');
         setTempMemberBubbleIndependent(activeGroup?.memberBubbleIndependent ?? false);
         setTempUserBubbleThemeId(activeGroup?.userBubbleThemeId ?? '');
         setTempAutonomyEnabled(activeGroup?.autonomyConfig?.enabled === true);
@@ -1280,7 +1282,7 @@ const GroupChat: React.FC = () => {
 
     // 两种模式共用：系统头（群名/时间/共享场景）。自主轮传 groupOverride 以支持
     // 非当前群（后台群）也用同一套头（默认 activeGroup，行为不变）。
-    const buildGroupSystemHeader = (currentMsgs: Message[], groupMembers: CharacterProfile[], groupOverride?: GroupProfile) => {
+    const buildGroupSystemHeader = (currentMsgs: Message[], groupMembers: CharacterProfile[], groupOverride?: GroupProfile, viewer?: string) => {
         const grp = groupOverride ?? activeGroup;
         const lastMsg = currentMsgs[currentMsgs.length - 1];
         const timeGapInfo = lastMsg ? getTimeGapHint(lastMsg.timestamp) : "这是群聊的第一条消息。";
@@ -1297,7 +1299,7 @@ const GroupChat: React.FC = () => {
 当前系统时间: ${currentTimeStr}
 时间流逝感知: ${timeGapInfo}
 
-${sharedScene.text}${grp ? buildGroupTopicContext(grp) : ''}`;
+${sharedScene.text}${grp ? buildGroupTopicContext(grp, viewer) : ''}`;
         return { header, sharedScene };
     };
 
@@ -1328,8 +1330,12 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp) : ''}`;
         // 私聊+群聊合并时间线：让角色看清两条线的先后关系，感情才能衔接。
         // includeProcessed=true——被宫殿归档的私聊也是"底色"，不能漏
         const privateMsgs = await DB.getRecentMessagesByCharId(member.id, timelineCap, true);
+        const sinceId = (member.contextRangePolicyVersion || 0) >= 1 ? member.contextUserStartMessageId : member.hideBeforeMessageId;
+        const notes = await personalContext(member.id, liveGroupMsgs.slice(-3).map(m => m.type === 'text' ? m.content : '').join(' '), {
+            groupId: grp?.id, includeGroups: true, includeDates: true, sinceId,
+        }).catch(() => '');
         const memberTimeline = buildMemberTimeline({
-            privateMsgs,
+            privateMsgs: privateMsgs.filter(m => m.id >= (sinceId || 0)),
             groupMsgs: liveGroupMsgs,
             cap: timelineCap,
             resolveSpeaker: (m) => m.charId === member.id
@@ -1344,6 +1350,7 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp) : ''}`;
 <<< 角色档案 START: ${member.name} (ID: ${member.id}) >>>
 ${coreContext}
 
+${notes}
 [重点：私聊状态 (Private Context)]:
 - **私聊空窗期**: ${privateGapInfo}
 - **重要指令**: 如果 [私聊空窗期] 显示 "刚刚" 或 "几小时前"，请【忽略】群聊的时间流逝感知。哪怕群里很久没说话，只要你和用户私底下刚聊过，就【严禁】说 "好久不见" 或表现出疏离感。
@@ -1404,16 +1411,13 @@ ${memberTimeline || '(暂无互动记录)'}
                 if (force) addToast(`最近 ${GROUP_TOPIC_HOT_ZONE} 条会保留原文；热区以前暂无可整理记录`, 'info');
                 return false;
             }
+            batchPlan.messages = fitTopicBatch(batchPlan.messages, charactersRef.current, userProfile.name);
             setGroupPalaceStatus(`正在把 ${batchPlan.messages.length} 条旧群聊整理成公共话题盒…`);
             setSummaryProgress(`正在整理 ${batchPlan.messages.length} 条旧群聊…`);
             const prompt = buildGroupTopicPrompt(groupForArchive, batchPlan.messages, charactersRef.current, userProfile.name);
-            const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
-                body: JSON.stringify({ model: apiConfig.model, messages: [{ role: 'user', content: prompt }], temperature: 0.3, max_tokens: 2000 }),
-            });
-            if (!response.ok) throw new Error(`API 返回 ${response.status}`);
-            const data = await safeResponseJson(response);
+            const data = await completeChat(apiConfig, {
+                model: apiConfig.model, messages: [{ role: 'user', content: prompt }], temperature: 0.3, max_tokens: 2000,
+            }, { maxRetries: 0 });
             const parsed = parseGroupTopicBox(data.choices?.[0]?.message?.content || '');
             if (!parsed) throw new Error('总结格式无法解析');
 
@@ -1429,9 +1433,9 @@ ${memberTimeline || '(暂无互动记录)'}
             });
             setActiveGroup(updatedGroup);
 
-            // 成盒时给所有当前成员一张私聊卡。正文可被私聊上下文/归档正常解析；
+            // 只发给能读取整个批次的人。
             // metadata 保留引用，后续编辑/删除公共盒时同步这些卡片。
-            await Promise.all(groupForArchive.members.map(memberId => DB.saveMessage({
+            await Promise.all(box.deliveredMemberIds.map(memberId => DB.saveMessage({
                 charId: memberId,
                 role: 'system',
                 type: 'group_topic_card',
@@ -1439,10 +1443,10 @@ ${memberTimeline || '(暂无互动记录)'}
                 metadata: { groupTopicBox: { ...box, groupName: groupForArchive.name } },
             })));
             // 话题盒卡片是直接写进成员私聊历史的，也就是 fire_pack 转写的直接来源
-            markGroupMembersDirty(groupForArchive.members);
+            markGroupMembersDirty(box.deliveredMemberIds);
             const remaining = groupTopicPendingCount(allMsgs, box.sourceEndMessageId);
             setTopicPendingCount(remaining);
-            addToast(`「${box.title}」已成盒，并送达 ${groupForArchive.members.length} 位成员私聊`, 'success');
+            addToast(`「${box.title}」已成盒，并送达 ${box.deliveredMemberIds.length} 位成员私聊`, 'success');
             return true;
         } catch (err: any) {
             console.warn('[GroupChat] 公共话题盒整理失败:', err);
@@ -1511,14 +1515,9 @@ ${memberTimeline || '(暂无互动记录)'}
         try {
             // 1. Prepare Group Context
             const groupMembers = characters.filter(c => activeGroup.members.includes(c.id));
-            const { header, sharedScene } = buildGroupSystemHeader(currentMsgs, groupMembers);
-
-            let context = header;
-
-            // 2. Inject Member Context (Strict Isolation via ContextBuilder)
-            for (const member of groupMembers) {
-                context += await buildMemberBlock(member, currentMsgs, sharedScene);
-            }
+            currentMsgs = currentMsgs.filter(m => publicToAll(m, activeGroup.members));
+            const { header } = buildGroupSystemHeader(currentMsgs, groupMembers);
+            const context = header + publicCast(groupMembers);
 
             // 3. Group History + 导演任务指令（模板原文照搬进 utils/groupChat/prompts.ts）
             const liveHistoryMsgs = currentMsgs.filter(m => m.id > (activeGroup.archivedThroughMessageId || 0));
@@ -1541,7 +1540,7 @@ ${memberTimeline || '(暂无互动记录)'}
             const prompt = `${context}\n\n${buildDirectorInstruction(history, emojiContextStr)}${htmlPromptExt}\n`;
 
             const data = await completeGroupChatWithMcp({
-                url: `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
+                api: apiConfig, url: `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: {
                     model: apiConfig.model,
@@ -1611,7 +1610,7 @@ ${memberTimeline || '(暂无互动记录)'}
     // 轮询模式：按成员固定顺序逐个调用，后发言者能看到前面成员本轮刚说的话
     // （串号天然无解可能 → 天然解决），角色可输出 [[SKIP]] 本轮沉默。
     // 单成员失败只跳过该成员，不杀整轮。
-    const triggerRoundRobin = async (currentMsgs: Message[]) => {
+    const triggerRoundRobin = async (currentMsgs: Message[], single = false) => {
         if (!activeGroup) return;
         if (!apiConfig.apiKey) {
             addToast('请先在设置里填好 API', 'error');
@@ -1627,20 +1626,22 @@ ${memberTimeline || '(暂无互动记录)'}
 
         try {
             const groupMembers = characters.filter(c => activeGroup.members.includes(c.id));
-            let roundMsgs = [...currentMsgs];
+            let sharedHistory = [...currentMsgs];
 
-            for (const member of groupMembers) {
+            const speaker = nextSpeaker(groupMembers, currentMsgs);
+            for (const member of single ? (speaker ? [speaker] : []) : groupMembers) {
                 if (abort.signal.aborted) break;
                 try {
                     // 每位成员基于"此刻"的群历史构建上下文——包含本轮先发言成员的新消息
-                    const { header, sharedScene } = buildGroupSystemHeader(roundMsgs, groupMembers);
+                    const roundMsgs = sharedHistory.filter(m => canReadGroup(m, member.id));
+                    const { header, sharedScene } = buildGroupSystemHeader(roundMsgs, [member], activeGroup, member.id);
                     const memberBlock = await buildMemberBlock(member, roundMsgs, sharedScene);
                     const liveRoundMsgs = roundMsgs.filter(m => m.id > (activeGroup.archivedThroughMessageId || 0));
                     const historyWindow = liveRoundMsgs.slice(-contextLimit);
                     const preparedHistory = await materializeVisionDescriptions(historyWindow, apiConfig.visionApi);
+                    // 共享原始历史及已写回的描述，每人单独筛选。即使上一位跳过或报错，也不沿用其可见范围。
                     const preparedById = new Map(preparedHistory.map(message => [message.id, message]));
-                    // 轮询模式后续成员继续复用本轮刚写回的描述，不能每位成员各识图一次。
-                    roundMsgs = roundMsgs.map(message => preparedById.get(message.id) || message);
+                    sharedHistory = sharedHistory.map(message => preparedById.get(message.id) || message);
                     const history = buildGroupHistoryBlock(
                         preparedHistory,
                         characters,
@@ -1653,10 +1654,10 @@ ${memberTimeline || '(暂无互动记录)'}
                     const htmlPromptExt = activeGroup.htmlModeEnabled
                         ? `\n\n${buildHtmlPrompt(activeGroup.htmlModeCustomPrompt)}`
                         : '';
-                    const prompt = `${header}${memberBlock}\n\n${buildRoundRobinInstruction(member.name, history, emojiContextStr)}${htmlPromptExt}\n`;
+                    const prompt = `${header}${memberBlock}\n\n${buildRoundRobinInstruction(member.name, history, emojiContextStr) + NORMAL_CHAT_STYLE + (single ? '本轮仅由你接话，如确实不知情可自然询问。' : '')}${htmlPromptExt}\n`;
 
                     const data = await completeGroupChatWithMcp({
-                        url: `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
+                        api: apiConfig, url: `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                         body: {
                             model: apiConfig.model,
@@ -1690,7 +1691,10 @@ ${memberTimeline || '(暂无互动记录)'}
                         text = text.slice(member.name.length + 1).trim();
                     }
                     const { skipped, content } = stripSkipMarker(text);
-                    if (skipped) continue; // 本轮潜水
+                    if (skipped) {
+                        if (single) addToast(member.name + ' 暂时没接话，可 @ 其他成员', 'info');
+                        continue;
+                    }
 
                     await dispatchMemberActions([{ charId: member.id, content }], {
                         groupId: activeGroup.id,
@@ -1707,7 +1711,7 @@ ${memberTimeline || '(暂无互动记录)'}
                     });
 
                     // 刷新滚动历史给下一位成员
-                    roundMsgs = await DB.getGroupMessages(activeGroup.id);
+                    if (!single) sharedHistory = (await DB.getRecentGroupMessagesWithCount(activeGroup.id, Math.max(contextLimit, activeGroup.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP, GROUP_TOPIC_HOT_ZONE))).messages;
 
                     // 成员间随机间隔，增强真实感
                     if (!abort.signal.aborted) {
@@ -1759,15 +1763,14 @@ ${memberTimeline || '(暂无互动记录)'}
             const groupMembers = charactersRef.current.filter(c => group.members.includes(c.id));
             if (groupMembers.length === 0) return;
             const promptCap = Math.max(contextLimitRef.current, group.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP, GROUP_TOPIC_HOT_ZONE);
-            const { messages: freshMsgs } = await DB.getRecentGroupMessagesWithCount(group.id, promptCap);
+            const { messages: original } = await DB.getRecentGroupMessagesWithCount(group.id, promptCap);
+            const focus = group.replyMode !== 'director' ? nextSpeaker(groupMembers, original) : undefined;
+            const freshMsgs = original.filter(m => focus ? canReadGroup(m, focus.id) : publicToAll(m, group.members));
             const refreshIfActive = async () => { if (activeGroupRef.current?.id === group.id) await refreshMessages(group.id); };
 
             // 1. 与手动轮同一套上下文（群头 + 成员档案 + 历史），保证角色表现完全一致
-            const { header, sharedScene } = buildGroupSystemHeader(freshMsgs, groupMembers, group);
-            let context = header;
-            for (const member of groupMembers) {
-                context += await buildMemberBlock(member, freshMsgs, sharedScene, group);
-            }
+            const { header, sharedScene } = buildGroupSystemHeader(freshMsgs, focus ? [focus] : groupMembers, group, focus?.id);
+            const context = header + (focus ? await buildMemberBlock(focus, freshMsgs, sharedScene, group) : publicCast(groupMembers));
             const liveHistoryMsgs = freshMsgs.filter(m => m.id > (group.archivedThroughMessageId || 0));
             const historyWindow = liveHistoryMsgs.slice(-contextLimitRef.current);
             const preparedHistory = await materializeVisionDescriptions(historyWindow, apiCfg.visionApi);
@@ -1802,7 +1805,7 @@ ${memberTimeline || '(暂无互动记录)'}
             })}\n`;
 
             const data = await completeGroupChatWithMcp({
-                url: `${apiCfg.baseUrl.replace(/\/+$/, '')}/chat/completions`,
+                api: apiCfg, url: `${apiCfg.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiCfg.apiKey}` },
                 body: {
                     model: apiCfg.model,
@@ -1819,7 +1822,7 @@ ${memberTimeline || '(暂无互动记录)'}
             // 4. 解析 + 双保险：丢弃任何 charId='user' 的动作（严禁代替玩家发言），
             //    单轮截断到 MAX_MESSAGES_PER_AUTONOMY_ROUND（最大连续消息保护）
             const rawContent = data.choices?.[0]?.message?.content ?? '';
-            const rawActions = parseDirectorActions(rawContent).filter(a => a.charId !== 'user');
+            const rawActions = parseDirectorActions(rawContent).filter(a => a.charId !== 'user' && (!focus || a.charId === focus.id));
             if (rawActions.length === 0 && String(rawContent).trim()) {
                 console.warn('[GroupAutonomy] 自主轮输出无法解析（按全员沉默处理）', { groupId: group.id });
             }
@@ -1928,8 +1931,8 @@ ${memberTimeline || '(暂无互动记录)'}
         // 避免“用户没点加载历史 → AI 也只能看见 50 条”的耦合。
         const promptCap = Math.max(contextLimit, activeGroup.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP, GROUP_TOPIC_HOT_ZONE);
         const { messages: freshMsgs } = await DB.getRecentGroupMessagesWithCount(activeGroup.id, promptCap);
-        if (activeGroup?.replyMode === 'roundRobin') {
-            triggerRoundRobin(freshMsgs);
+        if (activeGroup.replyMode !== 'director') {
+            triggerRoundRobin(freshMsgs, activeGroup.replyMode !== 'roundRobin');
         } else {
             triggerDirector(freshMsgs);
         }
@@ -2335,19 +2338,23 @@ ${memberTimeline || '(暂无互动记录)'}
                     <div className="pt-2 border-t border-slate-100">
                         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">回复生成模式</label>
                         <div className="flex flex-col gap-2">
+                            <button type="button" onClick={() => setTempReplyMode('single')} className={`p-3 rounded-xl border text-left ${tempReplyMode === 'single' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white'}`}>
+                                <div className="text-xs font-bold text-slate-700">单人接话 · 独立记忆（默认）</div>
+                                <p className="text-[10px] text-slate-500 mt-1">每轮一次请求，只读取接话人的经历。@姓名 可点名，否则依次接话。</p>
+                            </button>
                             <div
                                 onClick={() => { setTempReplyMode('director'); trackEvent('切换群聊回复生成模式', { mode: 'director' }); }}
                                 className={`p-3 rounded-xl border cursor-pointer transition-all ${tempReplyMode === 'director' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white hover:border-slate-300'}`}
                             >
-                                <div className="text-xs font-bold text-slate-700">导演模式（默认）</div>
-                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">一次 API 调用生成整轮群聊。快、省 token，但角色偶尔可能串号。</p>
+                                <div className="text-xs font-bold text-slate-700">导演模式 · 仅公共记录</div>
+                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">一次请求生成多人对话，不读取任何人的私聊或个人经历。</p>
                             </div>
                             <div
                                 onClick={() => { setTempReplyMode('roundRobin'); trackEvent('切换群聊回复生成模式', { mode: 'roundRobin' }); }}
                                 className={`p-3 rounded-xl border cursor-pointer transition-all ${tempReplyMode === 'roundRobin' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white hover:border-slate-300'}`}
                             >
                                 <div className="text-xs font-bold text-slate-700">轮询模式</div>
-                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">每位成员单独调用一次 API，按顺序逐个发言（每人必发言）。更真实、彻底防串号，但更慢，token 消耗约为导演模式 × 成员数。</p>
+                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">每人独立请求一次，读取自己的经历，可接续前面成员已公开的话或选择沉默。请求量随人数增加。</p>
                             </div>
                         </div>
                     </div>

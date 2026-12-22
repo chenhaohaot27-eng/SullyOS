@@ -1,3 +1,4 @@
+import { completeChat, buildAssistantToolFollowUpMessage, type ChatCompletionApiConfig } from '../chatCompletionClient';
 import { safeResponseJson } from '../safeApi';
 import { callMcpTool, getMcpUseNativeTools } from '../mcpClient';
 import {
@@ -12,6 +13,7 @@ import {
 import { buildToolResultMessage, normalizeToolCallsForCompat } from '../toolCallCompat';
 
 interface GroupMcpCompletionOptions {
+    api?: ChatCompletionApiConfig;
     url: string;
     headers: HeadersInit;
     body: Record<string, any>;
@@ -37,6 +39,11 @@ export async function completeGroupChatWithMcp(options: GroupMcpCompletionOption
     const usageTotal: Record<string, number> = {};
 
     const request = async (body: Record<string, any>): Promise<any> => {
+        if (options.api) {
+            const data = await completeChat(options.api, body, { signal: options.signal, maxRetries: 0 });
+            mergeUsage(usageTotal, data.usage);
+            return data;
+        }
         const response = await fetch(options.url, {
             method: 'POST',
             headers: options.headers,
@@ -89,11 +96,7 @@ export async function completeGroupChatWithMcp(options: GroupMcpCompletionOption
             `group_${iteration}`,
         );
         if (!toolCalls.length) break;
-        conversationMessages.push({
-            role: 'assistant',
-            content: data.choices[0].message.content || '(调用工具中)',
-            tool_calls: toolCalls,
-        });
+        conversationMessages.push(buildAssistantToolFollowUpMessage(data.choices[0].message, toolCalls));
         for (const toolCall of toolCalls) {
             const exposedName = toolCall.function?.name || '';
             const hit = resolve.get(exposedName);

@@ -18,8 +18,9 @@ const theater = (createdAt: number): StoryTheaterEntry => ({
 const build = (privateMessages: Message[], storyMessages: Message[] = [], enabled = true) => buildContinuitySnapshot({
     character: { id: 'char-1', timeAwarenessEnabled: enabled },
     privateMessages,
-    storyTheaters: storyMessages.length > 0 ? [theater(NOW - 2 * DAY)] : [],
-    storyMessagesByEntryId: { 'story-1': storyMessages },
+    storyTheaters: storyMessages.length > 0 ? [{ ...theater(NOW - 2 * DAY), writesToCharacterMemory: true }] : [],
+    storyMessagesByEntryId: { 'story-1': storyMessages.map(m => ({ ...m, metadata: { source: 'story_theater',
+        personalNotes: [{ owner: 'char-1', kind: '亲历', text: m.content.replace(/<[^>]+>/g, '') }] } })) },
     now: NOW,
 });
 

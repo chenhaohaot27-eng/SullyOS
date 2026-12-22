@@ -1,3 +1,4 @@
+import { plainChat, NORMAL_CHAT_STYLE } from './individualMemory';
 import { ReiClient } from '@rei-standard/amsg-client';
 import {
   ActiveMsg2CharacterConfig,
@@ -716,9 +717,9 @@ export const buildFirePack = async (
     // 模板是现在打好、到点才渲染的，凡是「打包这一刻」的状态都不烤进去。
     // 具体拿掉哪些块、到点由谁补，见 ChatPrompts.PromptBuildOptions 上的表。
     { forFirePack: true },
-  );
+  ) + NORMAL_CHAT_STYLE;
   const recentTranscript = templateStub ? '' : ChatPrompts.buildMessageHistory(
-    recentMessages,
+    recentMessages.filter(plainChat),
     Math.min(char.contextLimit || 120, 120),
     char,
     userProfile,

@@ -207,9 +207,9 @@ describe('CallApp runtime references', () => {
   it('backs retained call snapshots up as media while text-only exports keep [图片]', () => {
     const exportSource = readFileSync(path.resolve(__dirname, '../context/OSContext.tsx'), 'utf8');
 
-    expect(exportSource).toContain("storeName === 'characters' || storeName === 'cc_custom_parts' || storeName === 'messages'");
+    expect(exportSource).toContain("if (!noImageStores.has(storeName)) await resolveBlobRefsDeep(item)");
     expect(exportSource).toContain("metadata.cameraSnapshotExpired = true");
-    expect(exportSource).toContain("|| !!m.metadata?.cameraSnapshotRef");
+    expect(exportSource).toContain("&& !item.metadata?.cameraSnapshotRef");
     expect(exportSource).toContain("companionAvatar: c.companionAvatar");
   });
 

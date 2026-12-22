@@ -1,4 +1,5 @@
 import type { CharacterProfile, Message, StoryTheaterEntry } from '../types';
+import { describeNote, notesFor } from './individualMemory';
 import { DB } from './db';
 
 export type ContinuityEventSource = 'story_theater' | 'call' | 'world' | 'schedule' | 'location';
@@ -75,24 +76,6 @@ export const extractCanonicalStoryText = (content: string): string => {
 
 const truncate = (text: string, limit: number): string => text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text;
 
-const storySummary = (entry: StoryTheaterEntry, relevantMessages: Message[], boundary: number): string => {
-    const archiveSummary = [...(entry.archives || [])]
-        .filter(archive => archive.summary?.trim() && archive.createdAt > boundary)
-        .sort((a, b) => b.createdAt - a.createdAt)[0]?.summary;
-    if (archiveSummary) return truncate(extractCanonicalStoryText(archiveSummary), 700);
-
-    const excerpts = relevantMessages
-        .filter(message => message.role === 'user' || message.role === 'assistant')
-        .slice(-4)
-        .map(message => {
-            const text = extractCanonicalStoryText(message.content);
-            if (!text) return '';
-            return `${message.role === 'user' ? '用户推进' : '剧情正文'}：${truncate(text, 260)}`;
-        })
-        .filter(Boolean);
-    return truncate(excerpts.join('；'), 700);
-};
-
 export const buildContinuitySnapshot = (input: ContinuityBuildInput): ContinuitySnapshot => {
     const { character, now } = input;
     const lastChatAt = lastChatBeforeCurrentTurn(input.privateMessages, character.id);
@@ -103,13 +86,13 @@ export const buildContinuitySnapshot = (input: ContinuityBuildInput): Continuity
             const relevantMessages = sortedMessages(input.storyMessagesByEntryId[entry.id] || [])
                 .filter(message => Number.isFinite(message.timestamp) && message.timestamp > boundary && message.timestamp <= now);
             if (relevantMessages.length === 0) return null;
-            const summary = storySummary(entry, relevantMessages, boundary);
+            const summary = truncate(relevantMessages.flatMap(m => notesFor(m, character.id, entry).map(describeNote)).join('；'), 700);
             if (!summary) return null;
             return {
                 source: 'story_theater' as const,
                 startedAt: relevantMessages[0].timestamp,
                 endedAt: relevantMessages[relevantMessages.length - 1].timestamp,
-                title: entry.title || undefined,
+                // Story titles and omniscient summaries may reveal information.
                 summary,
             };
         })
@@ -165,7 +148,7 @@ export const formatContinuityContext = (
             lines.push(`  - [${formatLocalDateTime(event.startedAt)}]${event.title ? `《${event.title}》` : ''} ${event.summary}`);
         });
     } else {
-        lines.push('- 上次普通私聊之后没有可确认的跨 App 事件记录。');
+        lines.push('- 跨 App 经历请以本人的个人记录为准。');
     }
     lines.push(
         '- 连续性规则：时间更晚的已确认事件优先于更早 Message 里的即时状态；不得把旧场景中的动作当作此刻仍在持续。',
@@ -179,20 +162,12 @@ export const loadContinuitySnapshot = async (
     character: CharacterProfile,
     now: number = Date.now(),
 ): Promise<ContinuitySnapshot> => {
-    const [privateMessages, storyTheaters] = await Promise.all([
+    const [privateMessages] = await Promise.all([
         DB.getRecentMessagesByCharIdMatching(character.id, 20, message => isNormalPrivateChatMessage(message, character.id)),
-        DB.getStoryTheaters(),
     ]);
-    const relevantEntries = storyTheaters.filter(entry => entry.characterIds.includes(character.id));
-    const storyRows = await Promise.all(relevantEntries.map(async entry => [
-        entry.id,
-        await DB.getRecentMessagesByCharId(`story-theater:${entry.id}`, 12, true),
-    ] as const));
+    // Personal notes (including older promises) are loaded once in chatRequestPayload.
     return buildContinuitySnapshot({
-        character,
-        privateMessages,
-        storyTheaters: relevantEntries,
-        storyMessagesByEntryId: Object.fromEntries(storyRows),
+        character, privateMessages, storyTheaters: [], storyMessagesByEntryId: {},
         now,
     });
 };

@@ -33,7 +33,8 @@ import PinLockSettingsSection from '../components/settings/PinLockSettingsSectio
 import { isPushVapidReady } from '../utils/pushVapid';
 import ApiCallLogModal from '../components/settings/ApiCallLogModal';
 import { DB } from '../utils/db';
-import { getBackupReminderState, setBackupReminderIntervalDays, daysSinceLastBackup, BACKUP_REMINDER_MIN_DAYS, BACKUP_REMINDER_MAX_DAYS } from '../utils/backupReminder';
+import { releaseBackup } from '../utils/streamBackup';
+import { markBackupDone, getBackupReminderState, setBackupReminderIntervalDays, daysSinceLastBackup, BACKUP_REMINDER_MIN_DAYS, BACKUP_REMINDER_MAX_DAYS } from '../utils/backupReminder';
 import {
     createAvatarModelBackup,
     getAvatarModelBackupInventory,
@@ -865,7 +866,10 @@ const Settings: React.FC = () => {
   // 用 ref 跟住当前的 object URL，关弹窗 / 重新导出 / 卸载时都能 revoke 到最新那个，
   // 不受 state 闭包过期影响。
   const downloadUrlRef = useRef<string>('');
+  const stagedFile = useRef<Blob | null>(null);
   const revokeDownloadUrl = useCallback(() => {
+      releaseBackup(stagedFile.current);
+      stagedFile.current = null;
       if (downloadUrlRef.current) {
           URL.revokeObjectURL(downloadUrlRef.current);
           downloadUrlRef.current = '';
@@ -873,6 +877,7 @@ const Settings: React.FC = () => {
       setDownloadUrl('');
   }, []);
   useEffect(() => () => {
+      releaseBackup(stagedFile.current);
       if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
   }, []);
 
@@ -1357,12 +1362,12 @@ const Settings: React.FC = () => {
       trackEvent('导出本地备份', { scope: mode });
       try {
           // 二次确认：整包备份（full / text_only）本就包含你的 API 密钥等设置——这是预期行为，
-          // 但绝不能发给别人。media_only 只有媒体、不含密钥，视为可分享。
+          // 所有备份都可能包含个人资料。
           if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
               const includesSettings = mode !== 'media_only';
               const msg = includesSettings
                   ? '该导出数据包含了明文密钥，请不要发送给任何人'
-                  : '该导出内容安全，可以用于分享';
+                  : '媒体包可能包含私人照片、用户资料、日程和银行状态。请仅自行保存，不要分享给他人。';
               if (!window.confirm(`${msg}\n\n点「确定」继续导出，「取消」中止。`)) {
                   trackEvent('取消导出前的密钥确认', { mode });
                   return;
@@ -1407,18 +1412,20 @@ const Settings: React.FC = () => {
                   // 全部分片写盘成功，才把临时文件改名为正式名并分享。
                   await Filesystem.rename({ from: tempName, to: fileName, directory: Directory.Cache });
                   const uriResult = await Filesystem.getUri({ directory: Directory.Cache, path: fileName });
-                  await Share.share({ title: `Sully Backup`, files: [uriResult.uri] });
+                  await Share.share({ title: 'Sully Backup', files: [uriResult.uri] });
+                  if (mode !== 'media_only' && window.confirm('确认已经把 ZIP 存到文件了吗？')) markBackupDone();
               } catch (e) {
                   console.error("Native write failed", e);
                   // 尽力清掉写了一半的残片，别留下损坏文件。
                   try { await Filesystem.deleteFile({ path: tempName, directory: Directory.Cache }); } catch { /* ignore */ }
                   trackEvent('保存备份文件到手机失败', { mode });
                   addToast("保存文件失败", "error");
-              }
+              } finally { releaseBackup(blob); }
           } else {
               // Web Download
               // 上一次导出的 object URL 先 revoke 掉，否则它会一直占着整包内存直到刷新页面。
-              if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
+              revokeDownloadUrl();
+              stagedFile.current = blob;
               const url = URL.createObjectURL(blob);
               downloadUrlRef.current = url;
               setDownloadUrl(url);
@@ -1426,6 +1433,8 @@ const Settings: React.FC = () => {
               setDownloadFileName(fileName);
               setShowExportModal(true);
 
+              // iOS requires a fresh tap for Save to Files. Avoid opening a large zip in the PWA.
+              if (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return;
               // Auto click
               const a = document.createElement('a');
               a.href = url;
@@ -4002,9 +4011,10 @@ const Settings: React.FC = () => {
           </div>
       </Modal>
 
-      {/* 强制导出 Modal */}
+      {/* Save to Files and explicit confirmation */}
       <Modal isOpen={showExportModal} title="备份下载" onClose={() => { revokeDownloadUrl(); setShowExportModal(false); }} footer={
           <div className="flex gap-2 w-full">
+               {/^Sully_Backup_(full|text_only)_/.test(downloadFileName) && <button className="flex-1 py-3 rounded-2xl bg-violet-600 font-bold text-white" onClick={() => { markBackupDone(); revokeDownloadUrl(); setShowExportModal(false); }}>已确认保存</button>}
                <button onClick={() => { revokeDownloadUrl(); setShowExportModal(false); }} className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl">关闭</button>
           </div>
       }>
@@ -4013,7 +4023,18 @@ const Settings: React.FC = () => {
                   <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-8 h-8"><path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" /></svg>
               </div>
               <p className="text-sm font-bold text-slate-700">备份文件已生成！</p>
-              <p className="text-xs text-slate-500">如果浏览器没有自动下载，请点击下方链接。</p>
+              <p className="text-xs text-slate-500">请在「文件」中确认 ZIP 已保存，再关闭此窗口。关闭不会更新备份时间。</p>
+              {stagedFile.current && typeof navigator.share === 'function' && <button className="block mx-auto bg-violet-100 text-violet-700 text-sm rounded-xl py-3 px-5" onClick={async () => {
+                  const file = stagedFile.current;
+                  if (!file) return;
+                  try {
+                      const files = [new File([file], downloadFileName, { type: 'application/zip' })];
+                      if (navigator.canShare && !navigator.canShare({ files })) throw new Error('unsupported');
+                      await navigator.share({ files });
+                  } catch (err: any) {
+                      if (err?.name !== 'AbortError') addToast('系统保存不可用，请点下方手动下载', 'info');
+                  }
+              }}>存储到「文件」 · {(stagedFile.current.size / 1048576).toFixed(1)} MB</button>}
               {downloadUrl && <a href={downloadUrl} download={downloadFileName} className="text-primary text-sm underline block py-2">点击手动下载 .zip</a>}
           </div>
       </Modal>

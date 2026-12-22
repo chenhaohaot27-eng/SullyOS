@@ -1,3 +1,4 @@
+import { tokenmarketTurns } from './tokenmarketSignatureRecovery';
 import { finalizeReply, frameReplyMessages, ReplyBoundaryError } from './replyBoundary';
 import { bindPeek } from './peekDiagnostics';
 import type { APIConfig } from '../types';
@@ -100,6 +101,7 @@ export async function completeChat(
     return data;
   }
 
+  if (!body.tools?.length && !body.functions?.length) body.messages = tokenmarketTurns({ ...apiConfig, model: body.model }, body.messages);
   const data = await safeFetchJson(
     `${normalizeApiBaseUrl(apiConfig.baseUrl)}/chat/completions`,
     {
@@ -138,7 +140,7 @@ export async function completeCharacterChat(
   const meta = options.meta ?? getApiCallAmbientContext();
   const messages = frameReplyMessages(body.messages, nonce);
   const unbind = bindPeek(body.messages, nonce, messages, apiConfig.apiKey);
-  let data;
+  let data: any;
   const recordValidation = (replyValidation: 'passed' | 'failed') => {
     // Only merge diagnostic metadata into the existing HTTP row. An early parser
     // failure may have no response yet; leave HTTP status/ok and unknown usage unset.

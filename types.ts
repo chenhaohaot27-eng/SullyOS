@@ -3223,7 +3223,7 @@ export interface GroupProfile {
      * 群回复生成模式：director = 一次调用生成整轮（默认，快、省 token）；
      * roundRobin = 每位成员单独调用一次 API，按成员顺序逐个发言（更真实、防串号，token ≈ 成员数倍）。
      */
-    replyMode?: 'director' | 'roundRobin';
+    replyMode?: 'director' | 'roundRobin' | 'single';
     /**
      * 成员独立气泡：true = 每位成员的气泡用其私聊 bubbleStyle 主题的 AI 侧；
      * false/undefined = 全员统一（现状白色）。
@@ -4237,8 +4237,10 @@ export interface FullBackupData {
         userBg?: string;
     };
     
+    giftImages?: { id: string; eventKey: string; imageRef: string }[];
     mediaAssets?: {
         charId: string;
+        visualIdentity?: VisualIdentity;
         avatar?: string;
         companionAvatar?: CompanionAvatarConfig;
         sprites?: Record<string, string>;

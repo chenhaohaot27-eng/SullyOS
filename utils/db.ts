@@ -788,7 +788,7 @@ export const DB = {
    * @param includeProcessed 是否包含已被记忆宫殿处理的消息（默认 false，即自动过滤）。
    *                         记忆归档、批量总结等需要完整历史的场景应传 true。
    */
-  getMessagesByCharId: async (charId: string, includeProcessed: boolean = false): Promise<Message[]> => {
+  getMessagesByCharId: async (charId: string, includeProcessed: boolean = false, includeLegacyMirrors = false): Promise<Message[]> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_MESSAGES, 'readonly');
@@ -796,7 +796,7 @@ export const DB = {
       const index = store.index('charId');
       const request = index.getAll(IDBKeyRange.only(charId));
       request.onsuccess = () => {
-          let results = (request.result || []).filter((m: Message) => !m.groupId);
+          let results = (request.result || []).filter((m: Message) => !m.groupId && (includeLegacyMirrors || m.metadata?.source !== 'story_theater_memory'));
           // 记忆宫殿：过滤已处理的消息（高水位标记之前的），用向量记忆替代
           if (!includeProcessed) {
               try {
@@ -843,7 +843,7 @@ export const DB = {
           const cursor = cursorReq.result;
           if (cursor && collected.length < limit) {
               const m = cursor.value as Message;
-              if (!m.groupId && (includeProcessed || m.id > hwm)) collected.push(m);
+              if (!m.groupId && m.metadata?.source !== 'story_theater_memory' && (includeProcessed || m.id > hwm)) collected.push(m);
               cursor.continue();
           } else {
               resolve(collected.reverse());
@@ -853,8 +853,23 @@ export const DB = {
     });
   },
 
-  // 连续性等只需要少量“符合语义的最近消息”时使用。倒序游标会跳过其它 App 写进同一
-  // charId 的记录，收够 limit 即停，避免为了找最后一次普通私聊把全部历史读进内存。
+  // 逐条读取剧情，只由调用方保留小段个人记忆，不累积剧情原文和图片。
+  scanPersonalHistory: async (thread: string, visit: (m: Message) => void): Promise<void> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_MESSAGES, 'readonly');
+          const req = tx.objectStore(STORE_MESSAGES).index('charId').openCursor(IDBKeyRange.only(thread));
+          req.onsuccess = () => {
+              const cur = req.result;
+              if (!cur) return;
+              try { visit(cur.value); cur.continue(); } catch (err) { tx.abort(); reject(err); }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('个人经历读取中断'));
+      });
+  },
+
+  // 连续性等只需要少量“符合语义的最近消息”时使用。倒序游标收够 limit 即停。
   getRecentMessagesByCharIdMatching: async (
     charId: string,
     limit: number,
@@ -882,17 +897,18 @@ export const DB = {
 
   // DateApp 等按来源展示的轻量历史读取：用 charId 索引倒序扫，只收集目标 source 的最近 N 条。
   // 这样不会为了渲染见面阅读模式，把该角色全量聊天（含图片/base64消息）一次性 getAll 进内存。
-  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number): Promise<Message[]> => {
+  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number, scanLimit = Infinity): Promise<Message[]> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_MESSAGES, 'readonly');
       const store = transaction.objectStore(STORE_MESSAGES);
       const index = store.index('charId');
       const collected: Message[] = [];
+      let scanned = 0;
       const cursorReq = index.openCursor(IDBKeyRange.only(charId), 'prev');
       cursorReq.onsuccess = () => {
           const cursor = cursorReq.result;
-          if (cursor && collected.length < limit) {
+          if (cursor && collected.length < limit && scanned++ < scanLimit) {
               const m = cursor.value as Message;
               if (!m.groupId && m.metadata?.source === source) collected.push(m);
               cursor.continue();
@@ -1003,13 +1019,18 @@ export const DB = {
   saveMessage: async (msg: Omit<Message, 'id' | 'timestamp'> & { timestamp?: number }): Promise<number> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-        const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
+        const transaction = db.transaction(msg.groupId ? [STORE_MESSAGES, STORE_GROUPS] : STORE_MESSAGES, 'readwrite');
         const store = transaction.objectStore(STORE_MESSAGES);
         const timestamp = typeof msg.timestamp === 'number' ? msg.timestamp : Date.now();
         const { timestamp: _ignored, ...payload } = msg;
-        const request = store.add({ ...payload, timestamp });
-        request.onsuccess = () => {
-            const newId = request.result as number;
+        let newId: number;
+        const insert = (group?: GroupProfile) => {
+            const metadata = group?.members ? { ...payload.metadata, groupAudience: [...group.members] } : payload.metadata;
+            const request = store.add({ ...payload, ...(metadata ? { metadata } : {}), timestamp });
+            request.onsuccess = () => { newId = request.result as number; };
+        };
+        transaction.onabort = () => reject(transaction.error || new Error('消息写入中断'));
+        transaction.oncomplete = () => {
             // 水位线自愈：新消息的自增 id 必然大于既有一切消息 id，也就必然大于水位线
             // （水位线本身是某条旧消息的 id）。出现 newId ≤ 水位线，只有一种可能——
             // IndexedDB 被浏览器清过、自增计数器归零，而 localStorage 里的记忆宫殿水位
@@ -1025,7 +1046,12 @@ export const DB = {
             } catch { /* localStorage 不可用时静默跳过 */ }
             resolve(newId);
         };
-        request.onerror = () => reject(request.error);
+        if (!msg.groupId) insert();
+        else {
+            const group = transaction.objectStore(STORE_GROUPS).get(msg.groupId);
+            group.onsuccess = () => insert(group.result);
+            group.onerror = () => reject(group.error);
+        }
     });
   },
 
@@ -1044,13 +1070,17 @@ export const DB = {
     const store = transaction.objectStore(STORE_MESSAGES);
     
     return new Promise((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error || new Error('消息更新中断'));
         const req = store.get(id);
         req.onsuccess = () => {
             const data = req.result as Message;
             if (data) {
                 data.content = content;
+                if (data.metadata?.source === 'story_theater') {
+                    data.metadata = { ...data.metadata, personalNotes: [], shareExperience: false };
+                }
                 store.put(data);
-                resolve();
             } else {
                 reject(new Error('Message not found'));
             }
@@ -1065,13 +1095,14 @@ export const DB = {
     const store = transaction.objectStore(STORE_MESSAGES);
 
     return new Promise((resolve, reject) => {
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error || new Error('消息更新中断'));
         const req = store.get(id);
         req.onsuccess = () => {
             const data = req.result as Message | undefined;
             if (data) {
                 (data as any).metadata = updater((data as any).metadata);
                 store.put(data);
-                resolve();
             } else {
                 reject(new Error('Message not found'));
             }
@@ -3689,6 +3720,7 @@ export const DB = {
       const applyMediaToChar = (c: CharacterProfile, media: NonNullable<FullBackupData['mediaAssets']>[number]): CharacterProfile => {
           return {
               ...c,
+              visualIdentity: media.visualIdentity || c.visualIdentity,
               avatar: media.avatar || c.avatar,
               companionAvatar: media.companionAvatar || c.companionAvatar,
               sprites: media.sprites || c.sprites,
@@ -3919,6 +3951,20 @@ export const DB = {
       // 礼物（Phase 6）：恢复端规范化在 giftBackup —— 单条损坏跳过、pending AI → interrupted
       // （绝不自动续跑生成）、data: imageRef → blob_assets 重新入库换回 blobref 令牌；
       // id/eventKey/createdAt/chat 链接/memoryId 全部原样保留。旧备份缺 gifts 字段 → 本段整体跳过。
+      await runSection('礼物图片', !!data.giftImages?.length && data.gifts === undefined, async () => {
+          // Only patch matching records. A media zip must never replace the gift ledger.
+          for (const image of data.giftImages || []) {
+              await beforeWrite(image, '礼物图片', true);
+              if (!image.imageRef?.startsWith('data:image/')) continue;
+              await withStore(STORE_GIFT_RECORDS, store => {
+                  const req = store.get(image.id);
+                  req.onsuccess = () => {
+                      const g = req.result;
+                      if (g?.image && g.eventKey === image.eventKey) store.put({ ...g, image: { ...g.image, imageRef: image.imageRef } });
+                  };
+              });
+          }
+      });
       await runSection('礼物', data.gifts !== undefined, async () => {
           const restored = await normalizeGiftRecordsAfterRestore(data.gifts, options.beforeWrite);
           await clearAndAdd(STORE_GIFT_RECORDS, restored, '礼物', false); // 资产已在 normalize 内经 beforeWrite 还原
@@ -4002,7 +4048,7 @@ export const DB = {
           data.xhsActivities = undefined as any;
       }, data.xhsActivities?.length || 0);
       await runSection('角色小红书主页', data.xhsOwnedPosts !== undefined, async () => {
-          await clearAndAdd(STORE_XHS_OWNED_POSTS, data.xhsOwnedPosts, '角色小红书主页', false);
+          await clearAndAdd(STORE_XHS_OWNED_POSTS, data.xhsOwnedPosts, '角色小红书主页', true);
           data.xhsOwnedPosts = undefined as any;
       }, data.xhsOwnedPosts?.length || 0);
       await runSection('小红书图库', data.xhsStockImages !== undefined, async () => {

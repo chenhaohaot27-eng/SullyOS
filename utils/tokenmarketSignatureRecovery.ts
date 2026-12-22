@@ -1,11 +1,29 @@
 import type { ChatCompletionApiConfig } from './chatCompletionClient';
 
+import { normalizeApiBaseUrl } from './apiConfigNormalize';
+import { mergeSystemMessages } from './systemMessageMerge';
+
 type Body = Record<string, any>;
 
 export class TokenmarketSignatureError extends Error {}
 
 export const isTokenmarketChat = (config: ChatCompletionApiConfig): boolean =>
-    config.apiFormat !== 'gemini-native' && /^https:\/\/api\.tiantoken\.com\/v1\/?$/i.test(config.baseUrl.trim());
+    config.apiFormat !== 'gemini-native' && /^https:\/\/api\.tiantoken\.com\/v1$/i.test(normalizeApiBaseUrl(config.baseUrl));
+
+export const isTokenmarketGemini = (config: ChatCompletionApiConfig) =>
+    isTokenmarketChat(config) && /gemini[-_ ]?3[.-]8[-_ ]?flash(?:\b|_)/i.test(config.model);
+
+// Some Gemini gateways ignore trailing system turns or interpret a final assistant as prefill.
+// Never touch native parts, signed turns or tool conversations. No automatic extra API call.
+export function tokenmarketTurns<T extends { role: string; content: any }>(config: ChatCompletionApiConfig, messages: T[]): T[] {
+    if (!isTokenmarketGemini(config) || !Array.isArray(messages) || !messages.length ||
+        messages.some(m => !m || Object.getOwnPropertySymbols(m).length || !['user','assistant','system'].includes(m.role) || Object.keys(m).some(k => !['role','content'].includes(k))
+            || (m.role === 'system' && typeof m.content !== 'string'))) return messages;
+    const merged = mergeSystemMessages(messages);
+    const ordered = merged[0]?.role === 'system' ? merged : [...merged.filter(m => m.role === 'system'), ...merged.filter(m => m.role !== 'system')];
+    if (ordered.at(-1)?.role === 'user') return ordered;
+    return [...ordered, { role: 'user', content: '请按本轮任务和既定格式继续。' } as T];
+}
 
 /** Only on explicit recovery, present local bubbles as quoted history instead of provider model turns. */
 function recoveryMessages(body: Body): Body[] | undefined {

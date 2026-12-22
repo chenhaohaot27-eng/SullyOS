@@ -1,3 +1,4 @@
+import { expiredBackups } from './streamBackup';
 /**
  * WebDAV Client for Cloud Backup
  *
@@ -399,7 +400,7 @@ export const cleanupOldBackups = async (config: CloudBackupConfig, keepCount: nu
     if (files.length <= keepCount) return 0;
 
     let deleted = 0;
-    const toDelete = files.slice(keepCount);
+    const toDelete = expiredBackups(files, keepCount);
     for (const file of toDelete) {
         if (await deleteBackup(config, file)) deleted++;
     }
