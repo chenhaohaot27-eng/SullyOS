@@ -3220,8 +3220,8 @@ export interface GroupProfile {
      */
     memberTimelineCap?: number;
     /**
-     * 群回复生成模式：director = 一次调用生成整轮（默认，快、省 token）；
-     * roundRobin = 每位成员单独调用一次 API，按成员顺序逐个发言（更真实、防串号，token ≈ 成员数倍）。
+     * 手动群回复默认 roundRobin，每位成员各自回顾、分别请求，可沉默。
+     * single 只让一人接话，director 单次生成多人，仅读公共记录。
      */
     replyMode?: 'director' | 'roundRobin' | 'single';
     /**

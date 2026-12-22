@@ -853,16 +853,18 @@ export const DB = {
     });
   },
 
-  // 逐条读取剧情，只由调用方保留小段个人记忆，不累积剧情原文和图片。
-  scanPersonalHistory: async (thread: string, visit: (m: Message) => void): Promise<void> => {
+  // 游标逐条读同一角色或剧情的记录，不累积原文和图片。倒序回顾时可以返回 false 提前结束。
+  scanPersonalHistory: async (
+      thread: string, visit: (m: Message) => void | boolean, direction: 'next' | 'prev' = 'next',
+  ): Promise<void> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
           const tx = db.transaction(STORE_MESSAGES, 'readonly');
-          const req = tx.objectStore(STORE_MESSAGES).index('charId').openCursor(IDBKeyRange.only(thread));
+          const req = tx.objectStore(STORE_MESSAGES).index('charId').openCursor(IDBKeyRange.only(thread), direction);
           req.onsuccess = () => {
               const cur = req.result;
               if (!cur) return;
-              try { visit(cur.value); cur.continue(); } catch (err) { tx.abort(); reject(err); }
+              try { if (visit(cur.value) !== false) cur.continue(); } catch (err) { tx.abort(); reject(err); }
           };
           tx.oncomplete = () => resolve();
           tx.onabort = () => reject(tx.error || new Error('个人经历读取中断'));

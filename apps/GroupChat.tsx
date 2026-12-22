@@ -5,7 +5,8 @@ import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
 import { Message, GroupProfile, CharacterProfile, MessageType, ChatTheme, BubbleStyle, EmojiCategory, GroupAutonomyLevel } from '../types';
 import { completeChat } from '../utils/chatCompletionClient';
-import { canReadGroup, publicToAll, personalContext, nextSpeaker, publicCast, NORMAL_CHAT_STYLE } from '../utils/individualMemory';
+import { canReadGroup, publicToAll, nextSpeaker, publicCast } from '../utils/individualMemory';
+import { loadMemberRecall, type RecallCounts } from '../utils/groupChat/memberRecall';
 import { fitTopicBatch } from '../utils/groupChat/topicBoxes';
 import Modal from '../components/os/Modal';
 import { ContextBuilder } from '../utils/context';
@@ -587,6 +588,10 @@ const GroupMessageItem = React.memo(({
 
 // --- Main Component ---
 
+const DEFAULT_REPLY_MODE = 'roundRobin';
+type MemberReceipt = RecallCounts & { id: string; status: '已回复' | '沉默' };
+type RoundReceipt = { groupId: string; mode: NonNullable<GroupProfile['replyMode']>; rows: MemberReceipt[] };
+
 const GroupChat: React.FC = () => {
     const { closeApp, groups, createGroup, updateGroup, deleteGroup, characters, apiConfig, addToast, userProfile, virtualTime, characterGroups, theme: osTheme, customThemes, realtimeConfig } = useOS();
     const [view, setView] = useState<'list' | 'chat'>('list');
@@ -599,6 +604,9 @@ const GroupChat: React.FC = () => {
     const [input, setInput] = useState('');
     const [isTyping, setIsTyping] = useState(false);
     const [mcpStatus, setMcpStatus] = useState('');
+    // Only counts from the current session, never a copy of a character's private context.
+    const [lastRound, setLastRound] = useState<RoundReceipt | null>(null);
+    const manualStarting = useRef(false);
     /** 群公共话题盒整理状态——非空时显示顶部胶囊状态条 */
     const [groupPalaceStatus, setGroupPalaceStatus] = useState<string>('');
 
@@ -681,7 +689,7 @@ const GroupChat: React.FC = () => {
     const [tempGroupName, setTempGroupName] = useState('');
     const [tempPrivateContextCap, setTempPrivateContextCap] = useState<number>(80);
     const [tempMemberTimelineCap, setTempMemberTimelineCap] = useState<number>(DEFAULT_MEMBER_TIMELINE_CAP);
-    const [tempReplyMode, setTempReplyMode] = useState<'director' | 'roundRobin' | 'single'>('single');
+    const [tempReplyMode, setTempReplyMode] = useState<NonNullable<GroupProfile['replyMode']>>(DEFAULT_REPLY_MODE);
     const [tempMemberBubbleIndependent, setTempMemberBubbleIndependent] = useState(false);
     const [tempUserBubbleThemeId, setTempUserBubbleThemeId] = useState<string>('');
     // 群自主活跃（B 类）：设置面板暂存值
@@ -795,22 +803,6 @@ const GroupChat: React.FC = () => {
         if (diffHours < 24) return `距离上次发言过了 ${diffHours} 小时，群里安静了大半天。`;
         // 隔天以上：明确"日子已经过去了"，别把上一条当作刚刚发生、无缝续上旧话题。
         return `距离群里上一条消息已经过了 ${diffDays} 天（${diffHours} 小时）。这段时间是真实流逝的——各自都过了好几天的生活，之前那个话题早就不是"刚才"的事了。除非有人明确重新提起，别当无事发生、直接续上几天前那句话；更自然的是有种"好久没聊了"的重启感，或者干脆聊点新的。`;
-    };
-
-    // New: Calculate private chat gap
-    const getPrivateTimeGap = async (charId: string): Promise<string> => {
-        // includeProcessed=true：私聊被记忆宫殿归档（高水位以下）后仍然算"聊过"，
-        // 否则全量归档过的角色会被误报成"从未私聊过"
-        const [lastMsg] = await DB.getRecentMessagesByCharId(charId, 1, true);
-        if (!lastMsg) return '从未私聊过';
-        const now = Date.now();
-        const diffMins = Math.floor((now - lastMsg.timestamp) / (1000 * 60));
-        const diffHours = Math.floor(diffMins / 60);
-        const diffDays = Math.floor(diffHours / 24);
-
-        if (diffMins < 60) return '刚刚才私聊过';
-        if (diffHours < 24) return `${diffHours}小时前私聊过`;
-        return `${diffDays}天前私聊过`;
     };
 
     // 发消息/派发气泡后刷新消息窗口：只取"当前窗口 + 新增"这么多条并同步总数。
@@ -1243,7 +1235,7 @@ const GroupChat: React.FC = () => {
         setTempGroupName(activeGroup?.name || '');
         setTempPrivateContextCap(activeGroup?.privateContextCap ?? 80);
         setTempMemberTimelineCap(activeGroup?.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP);
-        setTempReplyMode(activeGroup?.replyMode ?? 'single');
+        setTempReplyMode(activeGroup?.replyMode ?? DEFAULT_REPLY_MODE);
         setTempMemberBubbleIndependent(activeGroup?.memberBubbleIndependent ?? false);
         setTempUserBubbleThemeId(activeGroup?.userBubbleThemeId ?? '');
         setTempAutonomyEnabled(activeGroup?.autonomyConfig?.enabled === true);
@@ -1292,7 +1284,7 @@ const GroupChat: React.FC = () => {
         const weekNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
         const currentTimeStr = `${nowDate.getFullYear()}年${nowDate.getMonth() + 1}月${nowDate.getDate()}日 ${weekNames[nowDate.getDay()]} ${virtualTime.hours.toString().padStart(2, '0')}:${virtualTime.minutes.toString().padStart(2, '0')}`;
         const liveMsgs = currentMsgs.filter(m => m.id > (grp?.archivedThroughMessageId || 0));
-        const sharedScene = ContextBuilder.buildGroupSharedScene(groupMembers, userProfile, liveMsgs);
+        const sharedScene = ContextBuilder.buildGroupSharedScene(groupMembers, userProfileRef.current, liveMsgs);
 
         const header = `【系统：群聊模拟器配置】
 当前群名: "${grp?.name}"
@@ -1303,66 +1295,50 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp, viewer) : ''}`;
         return { header, sharedScene };
     };
 
-    // 两种模式共用：单个成员的角色档案块（记忆宫殿注入 + 私聊/群聊合并时间线）
+    // 每个请求只有一份个人档案；导演模式从不调用。
     const buildMemberBlock = async (
         member: CharacterProfile,
         currentMsgs: Message[],
         sharedScene: ReturnType<typeof ContextBuilder.buildGroupSharedScene>,
-        groupOverride?: GroupProfile,
-    ): Promise<string> => {
-        const grp = groupOverride ?? activeGroup;
-        const timelineCap = grp?.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP;
+        grp: GroupProfile,
+    ) => {
+        const timelineCap = grp.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP;
+        const user = userProfileRef.current;
         // 记忆宫殿检索源用当前群线程（滤掉媒体消息，base64 不能进 embedding query）：
         // 角色应召回与"群里正聊的话题"相关的记忆，而不是私聊近况（旧行为，召回跑偏）
         const liveGroupMsgs = currentMsgs.filter(m => m.id > (grp?.archivedThroughMessageId || 0));
         const palaceQueryMsgs = liveGroupMsgs.slice(-30).filter(m => !m.type || m.type === 'text');
-        await injectMemoryPalace(member, palaceQueryMsgs, undefined, userProfile.name);
+        const query = palaceQueryMsgs.slice(-3).map(m => m.content).join(' ');
+        // 一轮的检索结果只给本轮使用，避免复用旧查询留下的内容或污染角色对象。
+        const profile = { ...member, memoryPalaceInjection: '', roomPlatesInjection: '' };
+        const [recall] = await Promise.all([
+            loadMemberRecall(member, grp, query, user.name),
+            injectMemoryPalace(profile, palaceQueryMsgs, undefined, user.name),
+        ]);
         // 角色块：跳过共享场景已包含的部分（用户档案 / 共有 worldview / 共有世界书）
-        const coreContext = ContextBuilder.buildCoreContext(member, userProfile, true, undefined, {
+        const coreContext = ContextBuilder.buildCoreContext(profile, user, true, undefined, {
             skipUserProfile: true,
             skipWorldview: sharedScene.worldviewIsShared,
             skipWorldbookIds: sharedScene.sharedWorldbookIds,
             headerOverride: `[Group Member Profile: ${member.name}]`,
         }, { worldbookMessages: liveGroupMsgs });
-        // Get private gap string
-        const privateGapInfo = await getPrivateTimeGap(member.id);
-
-        // 私聊+群聊合并时间线：让角色看清两条线的先后关系，感情才能衔接。
-        // includeProcessed=true——被宫殿归档的私聊也是"底色"，不能漏
-        const privateMsgs = await DB.getRecentMessagesByCharId(member.id, timelineCap, true);
-        const sinceId = (member.contextRangePolicyVersion || 0) >= 1 ? member.contextUserStartMessageId : member.hideBeforeMessageId;
-        const notes = await personalContext(member.id, liveGroupMsgs.slice(-3).map(m => m.type === 'text' ? m.content : '').join(' '), {
-            groupId: grp?.id, includeGroups: true, includeDates: true, sinceId,
-        }).catch(() => '');
         const memberTimeline = buildMemberTimeline({
-            privateMsgs: privateMsgs.filter(m => m.id >= (sinceId || 0)),
+            privateMsgs: recall.timeline,
             groupMsgs: liveGroupMsgs,
             cap: timelineCap,
             resolveSpeaker: (m) => m.charId === member.id
                 ? '我'
-                : (characters.find(c => c.id === m.charId)?.name || '未知成员'),
-            stickerName: url => stickerNameFromUrl(emojis, url),
+                : (charactersRef.current.find(c => c.id === m.charId)?.name || '未知成员'),
+            stickerName: url => stickerNameFromUrl(emojisRef.current, url),
         });
 
-        // Construct Detailed Profile Wrapper
-        // CRITICAL FIX: Emphasize Private Context logic
-        return `
-<<< 角色档案 START: ${member.name} (ID: ${member.id}) >>>
-${coreContext}
-
-${notes}
-[重点：私聊状态 (Private Context)]:
-- **私聊空窗期**: ${privateGapInfo}
-- **重要指令**: 如果 [私聊空窗期] 显示 "刚刚" 或 "几小时前"，请【忽略】群聊的时间流逝感知。哪怕群里很久没说话，只要你和用户私底下刚聊过，就【严禁】说 "好久不见" 或表现出疏离感。
-- 你的近期互动时间线（按时间排序；[私聊]=你和用户单独聊的，别人看不见；[群聊]=本群公开记录。仅作为你内心状态的底色，不要变成默认反应模板）：
-${memberTimeline || '(暂无互动记录)'}
-- **先认清 U**：群聊里的用户，就是你一直在私聊、记忆和印象里认识的同一个人。已经建立的关系、承诺和亲密程度继续成立；公开场合可以换一种表达方式，但不能重置关系或突然把 U 当成普通陌生群友。
-- **关于私聊状态如何影响群聊表现**：
-  · 私聊在吵架 → **可能**有点别扭/冷淡/借题发挥，但**强度由你的性格决定**。情绪稳定的人不会因为私下闹矛盾就在群里失态；脾气大的人才会带情绪到群里。绝大多数情况是"心里有点疙瘩"而不是"摆脸色给所有人看"。
-  · 私聊在甜蜜 → **可能**想低调、不好意思声张，或者反而想隐隐显摆一下，看你性格。**不必每次都"支支吾吾"**——这是套路化反应，不真实。
-  · 关键原则：你是一个完整的人，不是"私聊状态的应激反应器"。群里此刻的状态由你本身、群聊话题和既有关系共同决定；私聊不必抢占群聊中心，但它建立的关系底色不会消失。
-<<< 角色档案 END >>>
-`;
+        const block = [
+            '<<< 角色档案 START: ' + member.name + ' (ID: ' + member.id + ') >>>',
+            coreContext,
+            memberTimeline && '近期时间线（私聊仅本人可见，群聊只代表当时公开的发言）',
+            memberTimeline, '<<< 角色档案 END >>>',
+        ].filter(Boolean).join('\n');
+        return { block, review: recall.review, counts: recall.counts };
     };
 
     // [[QUOTE: 片段]] 解析：从新到旧找 content 包含片段的文本消息，
@@ -1608,7 +1584,7 @@ ${memberTimeline || '(暂无互动记录)'}
     };
 
     // 轮询模式：按成员固定顺序逐个调用，后发言者能看到前面成员本轮刚说的话
-    // （串号天然无解可能 → 天然解决），角色可输出 [[SKIP]] 本轮沉默。
+    // 角色可输出 [[SKIP]] 本轮沉默，只把确实已公开的发言传给下一位。
     // 单成员失败只跳过该成员，不杀整轮。
     const triggerRoundRobin = async (currentMsgs: Message[], single = false) => {
         if (!activeGroup) return;
@@ -1621,6 +1597,7 @@ ${memberTimeline || '(暂无互动记录)'}
         abortRef.current = abort;
 
         const failed: string[] = [];
+        let spoken = false;
         let tokenPrompt = 0;
         let tokenCompletion = 0;
 
@@ -1633,11 +1610,18 @@ ${memberTimeline || '(暂无互动记录)'}
                 if (abort.signal.aborted) break;
                 try {
                     // 每位成员基于"此刻"的群历史构建上下文——包含本轮先发言成员的新消息
+                    setMcpStatus(member.name + ' 正在回顾最近的互动…');
                     const roundMsgs = sharedHistory.filter(m => canReadGroup(m, member.id));
                     const { header, sharedScene } = buildGroupSystemHeader(roundMsgs, [member], activeGroup, member.id);
-                    const memberBlock = await buildMemberBlock(member, roundMsgs, sharedScene);
+                    const { block: memberBlock, review, counts } = await buildMemberBlock(member, roundMsgs, sharedScene, activeGroup);
                     const liveRoundMsgs = roundMsgs.filter(m => m.id > (activeGroup.archivedThroughMessageId || 0));
                     const historyWindow = liveRoundMsgs.slice(-contextLimit);
+                    // 前几位可能连发许多气泡，保留本轮最初的公开提问，不能让最后发言的人丢失指代。
+                    const origin = currentMsgs.at(-1);
+                    if (origin?.role === 'user' && origin.type === 'text' && origin.id > (activeGroup.archivedThroughMessageId || 0)
+                        && canReadGroup(origin, member.id) && !historyWindow.some(m => m.id === origin.id)) {
+                        historyWindow.unshift(origin);
+                    }
                     const preparedHistory = await materializeVisionDescriptions(historyWindow, apiConfig.visionApi);
                     // 共享原始历史及已写回的描述，每人单独筛选。即使上一位跳过或报错，也不沿用其可见范围。
                     const preparedById = new Map(preparedHistory.map(message => [message.id, message]));
@@ -1654,8 +1638,15 @@ ${memberTimeline || '(暂无互动记录)'}
                     const htmlPromptExt = activeGroup.htmlModeEnabled
                         ? `\n\n${buildHtmlPrompt(activeGroup.htmlModeCustomPrompt)}`
                         : '';
-                    const prompt = `${header}${memberBlock}\n\n${buildRoundRobinInstruction(member.name, history, emojiContextStr) + NORMAL_CHAT_STYLE + (single ? '本轮仅由你接话，如确实不知情可自然询问。' : '')}${htmlPromptExt}\n`;
+                    const prompt = [
+                        header, memberBlock, buildRoundRobinInstruction(member.name, history, emojiContextStr),
+                        htmlPromptExt, review,
+                        '当前是手机群聊。根据上面的经历理解用户省略的前因。别人不知情时，你依然可以自然接上，只需说你们彼此听得懂的话。未亲历的事别冒认，未公开的细节不外传。',
+                        '只发你自己的气泡或约定的功能标记，不写回顾过程、旁白、舞台说明、第三人称动作。没有自然的话可说时仅输出 [[SKIP]]。',
+                    ].filter(Boolean).join('\n\n');
 
+                    if (abort.signal.aborted) break;
+                    setMcpStatus(member.name + ' 正在输入…');
                     const data = await completeGroupChatWithMcp({
                         api: apiConfig, url: `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
                         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
@@ -1691,6 +1682,10 @@ ${memberTimeline || '(暂无互动记录)'}
                         text = text.slice(member.name.length + 1).trim();
                     }
                     const { skipped, content } = stripSkipMarker(text);
+                    if (abort.signal.aborted) break;
+                    const receipt: MemberReceipt = { id: member.id, status: skipped ? '沉默' : '已回复', ...counts };
+                    setLastRound(prev => prev?.groupId === activeGroup.id
+                        ? { ...prev, rows: [...prev.rows, receipt] } : prev);
                     if (skipped) {
                         if (single) addToast(member.name + ' 暂时没接话，可 @ 其他成员', 'info');
                         continue;
@@ -1710,6 +1705,7 @@ ${memberTimeline || '(暂无互动记录)'}
                         htmlMode: !!activeGroup.htmlModeEnabled,
                     });
 
+                    spoken = true;
                     // 刷新滚动历史给下一位成员
                     if (!single) sharedHistory = (await DB.getRecentGroupMessagesWithCount(activeGroup.id, Math.max(contextLimit, activeGroup.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP, GROUP_TOPIC_HOT_ZONE))).messages;
 
@@ -1728,6 +1724,8 @@ ${memberTimeline || '(暂无互动记录)'}
                 addToast('已停止生成', 'info');
             } else if (failed.length > 0) {
                 addToast(`${failed.join('、')} 本轮回复失败（已跳过）`, 'error');
+            } else if (!single && !spoken && groupMembers.length) {
+                addToast('本轮成员都选择了沉默，可点问号查看个人回顾', 'info');
             }
         } finally {
             setIsTyping(false);
@@ -1750,7 +1748,7 @@ ${memberTimeline || '(暂无互动记录)'}
         if (!group || group.autonomyConfig?.enabled !== true) return;
         // 手动生成正在进行（当前群）或该群已有自主轮在跑：本轮放弃，等下一个检查点
         if (autonomyBusyGroupsRef.current.has(groupId)) return;
-        if (abortRef.current && activeGroupRef.current?.id === groupId) return;
+        if ((abortRef.current || manualStarting.current) && activeGroupRef.current?.id === groupId) return;
         const apiCfg = apiConfigRef.current;
         if (!apiCfg.apiKey) return;
         autonomyBusyGroupsRef.current.add(groupId);
@@ -1770,7 +1768,11 @@ ${memberTimeline || '(暂无互动记录)'}
 
             // 1. 与手动轮同一套上下文（群头 + 成员档案 + 历史），保证角色表现完全一致
             const { header, sharedScene } = buildGroupSystemHeader(freshMsgs, focus ? [focus] : groupMembers, group, focus?.id);
-            const context = header + (focus ? await buildMemberBlock(focus, freshMsgs, sharedScene, group) : publicCast(groupMembers));
+            const speaker = focus ? await buildMemberBlock(focus, freshMsgs, sharedScene, group) : undefined;
+            const context = header + '\n' + (speaker?.block ?? publicCast(groupMembers));
+            const perspective = speaker && focus
+                ? '\n' + speaker.review + '\n本次只能生成 ' + focus.name + '（ID ' + focus.id + '）的群消息，仍按指定的 JSON 数组格式输出。'
+                : '';
             const liveHistoryMsgs = freshMsgs.filter(m => m.id > (group.archivedThroughMessageId || 0));
             const historyWindow = liveHistoryMsgs.slice(-contextLimitRef.current);
             const preparedHistory = await materializeVisionDescriptions(historyWindow, apiCfg.visionApi);
@@ -1802,7 +1804,7 @@ ${memberTimeline || '(暂无互动记录)'}
                 userName: userProfileRef.current.name,
                 photoAllowed: photoPlan.allowed,
                 maxMessages: MAX_MESSAGES_PER_AUTONOMY_ROUND,
-            })}\n`;
+            })}${perspective}\n`;
 
             const data = await completeGroupChatWithMcp({
                 api: apiCfg, url: `${apiCfg.baseUrl.replace(/\/+$/, '')}/chat/completions`,
@@ -1930,11 +1932,19 @@ ${memberTimeline || '(暂无互动记录)'}
         // UI 固定只渲染 50 条，但模型仍应拿到完整近期热区；生成前独立读取，
         // 避免“用户没点加载历史 → AI 也只能看见 50 条”的耦合。
         const promptCap = Math.max(contextLimit, activeGroup.memberTimelineCap ?? DEFAULT_MEMBER_TIMELINE_CAP, GROUP_TOPIC_HOT_ZONE);
-        const { messages: freshMsgs } = await DB.getRecentGroupMessagesWithCount(activeGroup.id, promptCap);
-        if (activeGroup.replyMode !== 'director') {
-            triggerRoundRobin(freshMsgs, activeGroup.replyMode !== 'roundRobin');
-        } else {
-            triggerDirector(freshMsgs);
+        if (manualStarting.current || abortRef.current || autonomyBusyGroupsRef.current.has(activeGroup.id)) return;
+        manualStarting.current = true;
+        try {
+            const { messages: freshMsgs } = await DB.getRecentGroupMessagesWithCount(activeGroup.id, promptCap);
+            if (activeGroupRef.current?.id !== activeGroup.id) return;
+            const mode = activeGroup.replyMode ?? DEFAULT_REPLY_MODE;
+            setLastRound({ groupId: activeGroup.id, mode, rows: [] });
+            if (mode === 'director') await triggerDirector(freshMsgs);
+            else await triggerRoundRobin(freshMsgs, mode === 'single');
+        } catch {
+            addToast('读取本群记录失败，请稍后重试', 'error');
+        } finally {
+            manualStarting.current = false;
         }
     };
 
@@ -2015,6 +2025,8 @@ ${memberTimeline || '(暂无互动记录)'}
     }
 
     // CHAT VIEW
+    const currentRound = activeGroup && lastRound?.groupId === activeGroup.id ? lastRound : null;
+    const currentMode = activeGroup?.replyMode ?? DEFAULT_REPLY_MODE;
     // 动森彩蛋模式（与私聊同一开关联动）
     const acnh = osTheme.skin === 'animalcrossing' && osTheme.acnhChatSync !== false;
     const chatChromeStyle = osTheme.chatChromeStyle || 'soft';
@@ -2120,7 +2132,7 @@ ${memberTimeline || '(暂无互动记录)'}
                 memoryPalaceStatusText={groupPalaceStatus}
                 lastTokenUsage={lastTokenUsage}
                 tokenBreakdown={tokenBreakdown}
-                statusText={`${activeGroup?.members.length ?? 0} 成员`}
+                statusText={`${activeGroup?.members.length ?? 0} 成员 · ${currentMode === 'roundRobin' ? '轮询' : currentMode === 'single' ? '单人' : '导演'}`}
                 extraAction={{
                     label: '群聊记忆规则',
                     icon: <Question className="w-5 h-5" weight="bold" />,
@@ -2338,24 +2350,18 @@ ${memberTimeline || '(暂无互动记录)'}
                     <div className="pt-2 border-t border-slate-100">
                         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">回复生成模式</label>
                         <div className="flex flex-col gap-2">
-                            <button type="button" onClick={() => setTempReplyMode('single')} className={`p-3 rounded-xl border text-left ${tempReplyMode === 'single' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white'}`}>
-                                <div className="text-xs font-bold text-slate-700">单人接话 · 独立记忆（默认）</div>
-                                <p className="text-[10px] text-slate-500 mt-1">每轮一次请求，只读取接话人的经历。@姓名 可点名，否则依次接话。</p>
-                            </button>
-                            <div
-                                onClick={() => { setTempReplyMode('director'); trackEvent('切换群聊回复生成模式', { mode: 'director' }); }}
-                                className={`p-3 rounded-xl border cursor-pointer transition-all ${tempReplyMode === 'director' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white hover:border-slate-300'}`}
-                            >
-                                <div className="text-xs font-bold text-slate-700">导演模式 · 仅公共记录</div>
-                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">一次请求生成多人对话，不读取任何人的私聊或个人经历。</p>
-                            </div>
-                            <div
-                                onClick={() => { setTempReplyMode('roundRobin'); trackEvent('切换群聊回复生成模式', { mode: 'roundRobin' }); }}
-                                className={`p-3 rounded-xl border cursor-pointer transition-all ${tempReplyMode === 'roundRobin' ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white hover:border-slate-300'}`}
-                            >
-                                <div className="text-xs font-bold text-slate-700">轮询模式</div>
-                                <p className="text-[9px] text-slate-400 mt-1 leading-tight">每人独立请求一次，读取自己的经历，可接续前面成员已公开的话或选择沉默。请求量随人数增加。</p>
-                            </div>
+                            {([
+                                ['roundRobin', '轮询模式 · 各自回顾（默认）', '每人各请求一次，可沉默。每人只带自己的单聊、陪伴和剧情经历，接续群里已经公开的发言。用量随人数增加。'],
+                                ['single', '单人接话 · 独立记忆', '仅接话人回顾个人经历。@姓名 可以点名，未点名时依次接话。'],
+                                ['director', '导演模式 · 仅公共记录', '一次请求生成多人对话，仅读取群公共记录。'],
+                            ] as const).map(([mode, title, detail]) => (
+                                <button key={mode} type="button" aria-pressed={tempReplyMode === mode}
+                                    onClick={() => { setTempReplyMode(mode); trackEvent('切换群聊回复生成模式', { mode }); }}
+                                    className={`p-3 rounded-xl border text-left ${tempReplyMode === mode ? 'border-violet-400 bg-violet-50 ring-1 ring-violet-400' : 'border-slate-200 bg-white hover:border-slate-300'}`}>
+                                    <span className="block text-xs font-bold text-slate-700">{title}</span>
+                                    <span className="block text-[11px] text-slate-500 mt-1 leading-relaxed">{detail}</span>
+                                </button>
+                            ))}
                         </div>
                     </div>
 
@@ -2412,7 +2418,7 @@ ${memberTimeline || '(暂无互动记录)'}
                         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2 block">成员互动时间线条数 ({tempMemberTimelineCap})</label>
                         <input type="range" min="20" max="200" step="10" value={tempMemberTimelineCap} onChange={e => setTempMemberTimelineCap(parseInt(e.target.value))} className="w-full h-2 bg-slate-200 rounded-full appearance-none accent-violet-500" />
                         <div className="flex justify-between text-[10px] text-slate-400 mt-1"><span>20 (省流)</span><span>200 (完整)</span></div>
-                        <p className="text-[9px] text-slate-400 mt-1 leading-tight">群里发言时，每位成员参考的"私聊+群聊合并时间线"条数。这条时间线让角色在群里的感情与私聊衔接。</p>
+                        <p className="text-[9px] text-slate-400 mt-1 leading-tight">限制合并时间线的条数。轮询和单人接话会另外保留本人最近的单聊、陪伴和剧情回顾。</p>
                     </div>
 
                     {/* 公共话题盒：一次总结，全群共享，并在成盒时送达所有成员私聊。 */}
@@ -2444,7 +2450,7 @@ ${memberTimeline || '(暂无互动记录)'}
                             <p className="text-[11px] font-bold text-violet-700">一份总结，全群共同记住</p>
                             <p className="text-[10px] leading-5 text-violet-600/80">
                                 最近 {GROUP_TOPIC_HOT_ZONE} 条始终保留原文；更早的记录累计 {GROUP_TOPIC_BUFFER_THRESHOLD} 条后{(activeGroup?.topicArchiveMode || 'auto') === 'auto' ? '自动整理' : '等待你手动整理'}成公共话题盒。
-                                盒子只属于本群，同时会作为卡片送到每位成员私聊，之后可被各自的私聊上下文与归档正常理解。
+                                盒子只属于本群，只有能看到整段记录的成员才会收到私聊卡片。
                             </p>
                             <div className="flex items-center justify-between rounded-xl bg-white/70 px-3 py-2 text-[10px]">
                                 <span className="text-slate-500">热区以前待整理</span>
@@ -2828,8 +2834,32 @@ ${memberTimeline || '(暂无互动记录)'}
             {/* 群聊记忆规则 */}
             <Modal isOpen={modalType === 'help'} title="群聊记忆规则" onClose={() => setModalType('none')}>
                 <div className="space-y-4 text-sm text-slate-600 leading-relaxed">
-                    <div className="rounded-2xl bg-violet-50 border border-violet-100 p-4 text-violet-800">
-                        群聊内容不是排队延迟发送。角色在私聊中“隔天提起”，通常是最近群聊、话题盒或个人群聊记忆被当作本轮话题选中了。
+                    <section aria-label="本轮个人回顾" className="rounded-2xl bg-violet-50 border border-violet-100 p-4 text-violet-900">
+                        <div className="font-bold mb-1">本轮个人回顾</div>
+                        {!currentRound ? (
+                            <p className="text-xs leading-5">点闪电生成回复后，可以在这里查看每位成员请求中带了多少条个人记录。</p>
+                        ) : currentRound.mode === 'director' ? (
+                            <p className="text-xs leading-5">本轮用了导演模式，只带公共记录。要让成员各自回顾，请在群设置里选择轮询模式。</p>
+                        ) : (
+                            <>
+                                {currentRound.rows.length ? currentRound.rows.map(row => (
+                                    <div key={row.id} className="border-t border-violet-200/70 mt-2 pt-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="truncate font-semibold">{characters.find(c => c.id === row.id)?.name || '成员'}</span>
+                                            <span className="shrink-0 text-xs">{row.status}</span>
+                                        </div>
+                                        <p className="text-xs">单聊 {row.chat} · 陪伴 {row.date} · 剧情 {row.story}</p>
+                                        {row.incomplete && <p className="text-xs text-amber-800">部分记录读取失败</p>}
+                                    </div>
+                                )) : <p className="text-xs">{isTyping ? '正在生成…' : '暂无成功返回的成员请求'}</p>}
+                                <p className="text-[11px] mt-3 leading-5">只统计最近一次手动回复中成功返回的个人回顾，未计群消息、人设或记忆宫殿。此处仅显示条数。</p>
+                            </>
+                        )}
+                    </section>
+                    <div>
+                        <div className="font-bold text-slate-800 mb-1">成员如何回顾</div>
+                        <p>轮询和单人接话会保留本人最近的单聊（最多 6 条）、最近一次陪伴中的动作与对白（最多 12 条）以及本人知情的剧情笔记。无需开启记忆宫殿。旧剧情可长按楼层补录个人记忆。</p>
+                        <p className="mt-2">未参与者只能接上已公开的信息。轮询中可以沉默，每位成员仍会发起独立请求。</p>
                     </div>
                     <div>
                         <div className="font-bold text-slate-800 mb-1">最近群聊</div>
@@ -2837,7 +2867,7 @@ ${memberTimeline || '(暂无互动记录)'}
                     </div>
                     <div>
                         <div className="font-bold text-slate-800 mb-1">公共话题盒</div>
-                        <p>群聊积累到一定数量后，较旧内容会被压缩成群成员共享的话题盒，并进入各成员的私聊背景。因此旧话题可能在之后再次被提起。</p>
+                        <p>较旧消息会整理成话题盒，只送到当时可读取整段记录的成员私聊。旧消息缺少名单时，沿用群成员信息。</p>
                     </div>
                     <div>
                         <div className="font-bold text-slate-800 mb-1">个人群聊记忆</div>
