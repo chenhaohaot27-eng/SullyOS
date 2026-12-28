@@ -22,6 +22,8 @@ import { PeekHistoryDiagnostics } from './peekHistoryDiagnostics';
  */
 
 import { CharacterProfile, UserProfile, Message, Emoji, DateStyleConfig, DateObservation, DateObserveConfig, DateObserveCustomField } from '../types';
+import { fitDepthEntries, fitReplyHistory, type ReplyBudget } from './replyBudget';
+import { isReplyDiagnostic } from './chatReplyIssue';
 import { ContextBuilder } from './context';
 import { ChatPrompts } from './chatPrompts';
 import { injectMemoryPalace } from './memoryPalace/pipeline';
@@ -752,6 +754,7 @@ export const DatePrompts = {
      * 但文本本身来自 buildMessageHistory，卡片/媒体已压成短摘要。
      */
     buildPeekPayload: (input: {
+        replyBudget?: ReplyBudget;
         trace?: PeekTrace;
         char: CharacterProfile;
         userProfile: UserProfile;
@@ -770,14 +773,14 @@ export const DatePrompts = {
         const dateTimeOn = isDateTimeAwarenessOn(char);
         const timeStr = getRealTimeStr(charTz);
         const limit = char.contextLimit || 500;
-        const peekLimit = Math.min(limit, 50);
+        const peekLimit = Math.min(limit, input.replyBudget === 'compact' ? 12 : 50);
         const trace = input.trace;
         const history = trace && new PeekHistoryDiagnostics(trace, allMsgs, char.id);
         const lastMsg = allMsgs[allMsgs.length - 1];
         const gapHint = getTimeGapHint(lastMsg?.timestamp, charTz);
 
         const { apiMessages, historySlice } = ChatPrompts.buildMessageHistory(
-            prepareDatePlayerHistory(allMsgs, char),
+            prepareDatePlayerHistory(allMsgs.filter(m => !isReplyDiagnostic(m)), char),
             peekLimit,
             char,
             userProfile || ({} as UserProfile),
@@ -785,12 +788,15 @@ export const DatePrompts = {
             undefined,
             { useVisionDescriptions: input.useVisionDescriptions === true, onPeekParts: history?.onParts },
         );
-        const recentMsgs = flattenHistoryToText(apiMessages, history && ((i, text, prefix) => history.message(historySlice[i], text, prefix, i)));
+        // Account for text before flattening up to 50 turns into a single user item.
+        const kept = fitReplyHistory(apiMessages, input.replyBudget);
+        const offset = apiMessages.length - kept.length;
+        const recentMsgs = flattenHistoryToText(kept, history && ((i, text, prefix) => history.message(historySlice[offset + i], text, prefix, i)));
 
         // 线下时间感知关掉 → 抑制 buildCoreContext 的时间注入，让见面真正脱离现实时间线（纯架空）。
         // 世界书扫描：用压缩后的近期记录（peek 上限 50 条）激活关键词词条；constant/position 0/1/2/3/5/6
         // 仍由 buildCoreContext 既有语义注入，这里不另建第二套解析器。
-        const baseContext = ContextBuilder.buildCoreContext(char, userProfile, false, undefined, undefined, { skipTimeAwareness: !isDateTimeAwarenessOn(char), worldbookMessages: toWorldbookScanMessages(apiMessages), trace });
+        const baseContext = ContextBuilder.buildCoreContext(char, userProfile, false, undefined, undefined, { skipTimeAwareness: !isDateTimeAwarenessOn(char), worldbookMessages: toWorldbookScanMessages(kept), replyBudget: input.replyBudget, trace });
 
         // 文风预设也作用于开场感知；人称（pov）刻意不作用——peek 的设计就是
         // 第三人称旁观镜头（用户还没"走过去"），人称指令只影响 session 内叙述
@@ -848,6 +854,7 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
      * user 消息（send：刚落库的输入；reroll：触发上一条 AI 回复的那条）。
      */
     buildSessionPayload: async (input: {
+        replyBudget?: ReplyBudget;
         char: CharacterProfile;
         userProfile: UserProfile;
         allMsgs: Message[];
@@ -860,16 +867,18 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
     }): Promise<{ messages: ApiMessage[] }> => {
         const { char, userProfile, allMsgs, emojis, userText, variant } = input;
 
-        const historyMsgs = buildDateHistory(
-            allMsgs,
+        const eligible = allMsgs.filter(m => !isReplyDiagnostic(m));
+        const windowRows = input.replyBudget === 'compact' ? eligible.slice(-25) : eligible;
+        const historyMsgs = fitReplyHistory(buildDateHistory(
+            windowRows,
             char,
             userProfile,
             emojis,
             input.useVisionDescriptions === true,
-        );
+        ), input.replyBudget);
 
         // 向量召回挂到 char.memoryPalaceInjection，buildCoreContext 会读取
-        await injectMemoryPalace(char, allMsgs, undefined, userProfile?.name);
+        await injectMemoryPalace(char, windowRows, undefined, userProfile?.name);
 
         // 世界书动态激活（陪伴增强）：扫描窗口 = 与 Date context 对齐的压缩历史 + 本轮玩家输入。
         // constant 与 position 0/1/2/3/5/6 由 buildCoreContext 既有语义注入（作者注释顶部/底部
@@ -884,9 +893,9 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
             char.name,
             userProfile?.name || '',
         )).atDepth;
-        const messagesWithWorldbookDepth = injectWorldbookDepthEntries(historyMsgs, depthEntries);
+        const messagesWithWorldbookDepth = injectWorldbookDepthEntries(historyMsgs, fitDepthEntries(depthEntries, input.replyBudget));
 
-        const systemPrompt = ContextBuilder.buildCoreContext(char, userProfile, true, undefined, undefined, { skipTimeAwareness: !isDateTimeAwarenessOn(char), worldbookMessages: worldbookScan })
+        const systemPrompt = ContextBuilder.buildCoreContext(char, userProfile, true, undefined, undefined, { skipTimeAwareness: !isDateTimeAwarenessOn(char), worldbookMessages: worldbookScan, replyBudget: input.replyBudget })
             + buildVNModeBlock(char, userProfile?.name || '')
             + (input.meetingContext ? `\n\n### 本场见面情境（来自玩家接受的聊天邀请）\n${input.meetingContext}\n（这是玩家应约而来的见面，自然衔接该情境；不要重新邀请，也不要描述玩家赴约前的犹豫。）` : '');
 

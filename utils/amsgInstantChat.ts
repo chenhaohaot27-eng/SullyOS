@@ -25,6 +25,7 @@ import { ActiveMsgStore } from './activeMsgStore';
 import { trackEvent } from './analytics';
 import { cloudApiCallLogId, recordCloudApiCall, settleCloudApiCall } from './apiCallLog';
 import { announceEmotionDone } from './chatGenEvents';
+import { classifyReplyError, setReplyIssue } from './chatReplyIssue';
 import { dispatchAmsgResult } from './amsgResults';
 import { DB } from './db';
 import type { AmsgEmotionEvalSpec } from '../worker/amsg/src/emotionEval';
@@ -790,6 +791,7 @@ export const failInstantChatPending = async (
 ): Promise<void> => {
   if (getInstantChatPending(charId)?.uuid !== uuid) return;
   if (!clearInstantChatPending(charId)) return;
+  setReplyIssue(charId, classifyReplyError(reason, 'CLOUD'));
   // 这一轮随 chat 段上云的作废回执跟着作废：没销账 = 还是「未告知」，下一轮会重新
   // 注入。销掉的话角色永远不知道那条任务被作废过，聊天里许下的承诺就这么没了。
   discardInstantChatExpiredNotices(charId, uuid);

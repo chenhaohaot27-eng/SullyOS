@@ -1,5 +1,6 @@
 import type { CharacterProfile, Message } from '../types';
 import { DB } from './db';
+import { isReplyDiagnostic } from './chatReplyIssue';
 
 export const CONTEXT_RANGE_POLICY_VERSION = 1;
 export const DEFAULT_MANUAL_CONTEXT_LIMIT = 500;
@@ -159,6 +160,24 @@ export const loadCharacterContextRange = async (
         );
     return computeContextRangeSnapshot(sourceMessages, char, hwm);
 };
+
+export const SHORT_REPLY_LIMIT = 24;
+
+// A retry can only narrow the existing window. Never expire a saved breakpoint
+// just because our bounded cursor didn't reach it, even on the React fallback.
+export function shortReplyRange(rows: Message[], char: CharacterProfile, hwm: number): ContextRangeSnapshot {
+    const scoped = rows.filter(m => m.charId === char.id && m.metadata?.source !== 'story_theater_memory');
+    const snapshot = computeContextRangeSnapshot(scoped, char, hwm);
+    const start = positiveMessageId(char.contextUserStartMessageId) ?? 0;
+    const messages = snapshot.messages.filter(m => m.id >= start && !isReplyDiagnostic(m)).slice(-SHORT_REPLY_LIMIT);
+    return { ...snapshot, messages, effectiveStartMessageId: messages[0]?.id, userBreakpointExpired: false };
+}
+
+export async function loadShortReplyRange(char: CharacterProfile) {
+    // Leave a little space for prior diagnostics without scanning the entire archive.
+    const rows = await DB.getRecentMessagesByCharId(char.id, SHORT_REPLY_LIMIT * 2, true);
+    return shortReplyRange(rows, char, getMemoryPalaceHighWaterMarkForContext(char.id));
+}
 
 export const countMessagesFrom = (messages: Message[], messageId: number): number =>
     chronologicalPrivateMessages(messages).filter(message => message.id >= messageId).length;

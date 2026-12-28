@@ -1,5 +1,6 @@
 
 import { CharacterProfile, UserProfile, DailySchedule } from '../types';
+import { fitCoreContext, type ReplyBudget } from './replyBudget';
 import { normalizeUserImpression } from './impression';
 import { isScheduleFeatureOn } from './scheduleFeature';
 import { buildScheduleInjection as buildScheduleInjectionText } from './scheduleInjection';
@@ -122,6 +123,7 @@ export const ContextBuilder = {
             skipTimeAwareness?: boolean;
             /** Recent messages used to activate keyword-based worldbook entries. */
             worldbookMessages?: WorldbookScanMessage[];
+            replyBudget?: ReplyBudget;
             trace?: import('./peekDiagnostics').PeekTrace;
         },
         layout?: {
@@ -135,6 +137,7 @@ export const ContextBuilder = {
         },
     ): string => {
         const trace = timeOptions?.trace;
+        const sections: number[] = [];
         const skipBookIds = groupOptions?.skipWorldbookIds;
         // 分组共享世界书在 canonical 合并点统一并入（个人挂载 + CharacterGroup.worldbookIds，按 id 去重）
         const effectiveBooks = getEffectiveMountedWorldbooks(char).filter(wb => !skipBookIds || !skipBookIds.has(wb.id));
@@ -149,6 +152,7 @@ export const ContextBuilder = {
         context += `${groupOptions?.headerOverride ?? '[System: Roleplay Configuration]'}\n\n`;
 
         trace?.mark('系统配置头', context);
+        sections.push(context.length);
         // 1. 核心身份 (Identity)
         context += `### 你的身份 (Character)\n`;
         context += `- 名字: ${char.name}\n`;
@@ -158,6 +162,7 @@ export const ContextBuilder = {
         context += `- 核心性格/指令:\n${char.systemPrompt || '你是一个温柔、拟人化的AI伴侣。'}\n\n`;
 
         trace?.mark('当前角色卡', context);
+        sections.push(context.length);
         // 1a. 真实时间感知 (Time Awareness) — 跟随 timeAwarenessEnabled 设置，默认开启。
         // 统一在 buildCoreContext 注入，让所有调用方（私聊/查手机/人际关系/通话/约会…）都知道"现在"。
         // deferVolatile 时不在这里输出（时间精确到分钟、每轮都变，会打断 prompt 前缀缓存），
@@ -179,16 +184,19 @@ export const ContextBuilder = {
         }
 
         trace?.mark('自我认知', context);
+        sections.push(context.length);
         // 2. 世界观 (Worldview) - New Centralized Logic
         if (char.worldview && char.worldview.trim() && !groupOptions?.skipWorldview) {
             context += `### 世界观与设定 (World Settings)\n${char.worldview}\n\n`;
         }
 
         trace?.mark('世界观设定', context);
+        sections.push(context.length);
         context += formatWorldbookSection(worldbookSections.afterCharacter, '扩展设定集 (Worldbooks)', trace);
         context += formatWorldbookSection(worldbookSections.beforeExamples, '世界书 · 示例消息前', trace);
         context += formatWorldbookSection(worldbookSections.afterExamples, '世界书 · 示例消息后', trace);
 
+        sections.push(context.length);
         // 3. 用户画像 (User Profile)
         // 群聊场景下：用户画像已在共享场景块顶部，这里跳过避免重复
         if (!groupOptions?.skipUserProfile) {
@@ -198,6 +206,7 @@ export const ContextBuilder = {
         }
 
         trace?.mark('用户资料', context);
+        sections.push(context.length);
         // 4. [NEW] 印象档案 (Private Impression)
         // 这是角色对用户的私密看法，只有角色知道
         const imp = normalizeUserImpression(char.impression);
@@ -217,6 +226,7 @@ export const ContextBuilder = {
         }
 
         trace?.mark('关系及私密印象', context);
+        sections.push(context.length);
         // 4b. 底色认知（记忆宫殿门牌）— 常驻语义层
         // 与召回记忆不同：这是每轮都在的"你早已知道的背景"，不走相似度抽取。
         // 必须用 memoryPalaceEnabled 把关，理由同下方 5b：注入字段会被 saveCharacter
@@ -226,6 +236,7 @@ export const ContextBuilder = {
         }
 
         trace?.mark('记忆宫殿门牌', context);
+        sections.push(context.length);
         // 5. 记忆库 (Memory Bank)
         context += `### 记忆系统 (Memory Bank)\n`;
         trace?.mark('记忆栏标题', context);
@@ -304,6 +315,7 @@ export const ContextBuilder = {
         }
 
         trace?.mark('精炼记忆及记忆栏', context);
+        sections.push(context.length);
         // 6. 情绪底色 Buff (Emotion Buff Injection)
         // 放在角色设定之后，使所有调用 ContextBuilder 的 App 都能感知情绪状态
         // 总开关关闭时完全跳过，防止残留 buff 继续污染 prompt
@@ -315,9 +327,11 @@ export const ContextBuilder = {
         }
 
         trace?.mark('情绪状态', context);
+        sections.push(context.length);
         context += formatWorldbookSection(worldbookSections.authorsNoteTop, '世界书 · 作者注释顶部', trace);
         context += formatWorldbookSection(worldbookSections.authorsNoteBottom, '世界书 · 作者注释底部', trace);
 
+        sections.push(context.length);
         // 7. 表达底线 (Anti-Filler) —— 全 App 通用的精简版防套话提示。
         // 模型八股（空泛感慨、万能句式）是"没话找话"时的填充物，这里只做正向引导
         // （去挖具体素材），不列任何禁语——把禁语写进提示词反而会激活它（粉色大象）。
@@ -328,6 +342,7 @@ export const ContextBuilder = {
         }
 
         trace?.mark('表达规则', context);
+        context = fitCoreContext(context, sections, timeOptions?.replyBudget);
         // Debug: warn about missing context sections
         const missing: string[] = [];
         if (!char.systemPrompt) missing.push('systemPrompt');

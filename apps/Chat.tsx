@@ -55,6 +55,8 @@ import ActiveMsg2SettingsModal from '../components/chat/ActiveMsg2SettingsModal'
 import ThinkingChainSettingsModal from '../components/chat/ThinkingChainSettingsModal';
 import ScheduleChangeNotice from '../components/chat/ScheduleChangeNotice';
 import { useChatAI } from '../hooks/useChatAI';
+import { getReplyIssue, restoreReplyIssue, setReplyIssue, subscribeReplyIssues } from '../utils/chatReplyIssue';
+import { SHORT_REPLY_LIMIT } from '../utils/chatContextRange';
 import { cleanTextForTts, parseVoiceOutput } from '../utils/minimaxTts';
 import { collectVoiceBatchSubtitle, isPoisonedVoiceSubtitle } from '../utils/voiceSubtitle';
 import { synthesizeSpeechDetailed, characterHasVoice } from '../utils/ttsRouter';
@@ -166,6 +168,8 @@ const Chat: React.FC = () => {
     const scrollThrottleRef = useRef(0);
     const visibleCountRef = useRef(30);
     const activeCharIdRef = useRef(activeCharacterId);
+    const shortRetryBusy = useRef(false);
+    const replyIssue = React.useSyncExternalStore(subscribeReplyIssues, () => getReplyIssue(activeCharacterId));
     // 流式预览接棒过的正式消息在当前会话内始终跳过入场动画，避免后续 DB 刷新时动画类又被加回来。
     const streamPreviewHandoverIdsRef = useRef<Set<number>>(new Set());
     const registerStreamPreviewHandover = useCallback((charId: string, messageIds: number[]) => {
@@ -863,6 +867,7 @@ const Chat: React.FC = () => {
         // 内存才显示 30 条，首次打开会卡好几秒。totalCount 走 index.count，不反序列化、极廉价。
         const fetchLimit = requestedVisibleCount >= 100000 ? requestedVisibleCount : requestedVisibleCount + 16;
         const applyResult = (recent: Message[], totalCount: number) => {
+            if (activeCharacterId) restoreReplyIssue(activeCharacterId, recent);
             // 用 ref 取当前 char（避免闭包过期）
             const currentChar = charRef.current;
             // 不在视觉层过滤 hideBeforeMessageId —— 用户能往上滚回看，
@@ -1477,6 +1482,21 @@ const Chat: React.FC = () => {
         // 另走纯前端判定 (isTyping && 最后一条消息), 见渲染处.
         setInstantSendingActive(true);
         triggerAI(messages, undefined, () => setInstantSendingActive(false));
+    };
+
+    const retryShortReply = async () => {
+        if (!char || char.id !== activeCharIdRef.current || !getReplyIssue(char.id)?.canShorten
+            || shortRetryBusy.current || isTyping || instantChatPending || getInstantChatPending(char.id)) return;
+        shortRetryBusy.current = true;
+        const instant = isInstantConfigReady();
+        if (instant) setInstantSendingActive(true);
+        try {
+            // Reuse the already saved user turn. Never reroll or write a second copy of it.
+            await triggerAI(messages, undefined, instant ? () => setInstantSendingActive(false) : undefined,
+                { shortHistory: true });
+        } finally {
+            shortRetryBusy.current = false;
+        }
     };
 
     const handleReroll = async () => {
@@ -3907,6 +3927,23 @@ const Chat: React.FC = () => {
 
                 {/* 开关写着「已开启」、这一轮却在本地生成时，把原因说给用户听 */}
                 <InstantChatRouteNotice charId={activeCharacterId} />
+                {replyIssue && !isTyping && !instantChatPending && !selectionMode && (
+                    <div role="alert" className="mx-3 my-1 shrink-0 rounded-xl bg-slate-900/95 text-white px-3 py-2 text-xs leading-5 shadow-md">
+                        <div className="flex items-start gap-2">
+                            <span className="flex-1">{replyIssue.message} <span className="opacity-70">{replyIssue.code}</span></span>
+                            <button type="button" aria-label="关闭回复提示" className="px-2 text-lg" onClick={() => setReplyIssue(char.id, null)}>×</button>
+                        </div>
+                        {replyIssue.canShorten && (
+                            <button type="button" className="mt-1 py-2 px-3 rounded-lg bg-white text-slate-900 font-medium active:opacity-70"
+                                onClick={retryShortReply}>
+                                精简重试 · 最多带最近 {SHORT_REPLY_LIMIT} 条记录
+                            </button>
+                        )}
+                        {replyIssue.short && (replyIssue.code === 'CONTEXT' || replyIssue.code === 'SIZE') && (
+                            <div>已精简，请检查超长设定、附件或模型上限。</div>
+                        )}
+                    </div>
+                )}
 
                 <ChatInputArea
                     input={input} setInput={handleInputChange}

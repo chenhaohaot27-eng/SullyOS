@@ -15,6 +15,9 @@ import type { PipelineResult } from '../utils/memoryPalace/pipeline';
 import { incrementDigestRound, runCognitiveDigestion } from '../utils/memoryPalace';
 import { getRoomLabel } from '../utils/memoryPalace/types';
 import { extractContent } from '../utils/safeApi';
+import { isTokenmarketGemini } from '../utils/tokenmarketSignatureRecovery';
+import { classifyReplyError } from '../utils/chatReplyIssue';
+import { excerpt, type ReplyBudget } from '../utils/replyBudget';
 import { completeCharacterChat } from '../utils/chatCompletionClient';
 import Modal from '../components/os/Modal';
 import DateSession from '../components/date/DateSession';
@@ -124,6 +127,11 @@ const DateApp: React.FC = () => {
 
     const [peekStatus, setPeekStatus] = useState<string>('');
     const [peekLoading, setPeekLoading] = useState(false);
+    const [peekError, setPeekError] = useState('');
+    // Expires on unmount. A size rejection never triggers an automatic resend.
+    const compactMeetings = useRef(new Set<string>());
+    const dateBudget = (id: string): ReplyBudget | undefined =>
+        compactMeetings.current.has(id) ? 'compact' : isTokenmarketGemini(apiConfig) ? 'standard' : undefined;
     
     const [historyManaging, setHistoryManaging] = useState(false);
     const [selectedHistoryGroups, setSelectedHistoryGroups] = useState<Set<string>>(new Set());
@@ -251,7 +259,9 @@ const DateApp: React.FC = () => {
     const callLLM = async (messages: ApiMessage[], temperature: number, actor = char): Promise<string> => {
         if (actor) {
             const notes = await personalContext(actor.id, String(messages.at(-1)?.content || ''), { groups, includeGroups: true }).catch(() => '');
-            if (notes && messages[0]?.role === 'system') messages = [{ ...messages[0], content: messages[0].content + notes }, ...messages.slice(1)];
+            const budget = dateBudget(actor.id);
+            const added = budget ? excerpt(notes, budget === 'compact' ? 1500 : 8000) : notes;
+            if (added && messages[0]?.role === 'system') messages = [{ ...messages[0], content: messages[0].content + added }, ...messages.slice(1)];
         }
         // Phase 2C：见面请求统一走 chatCompletionClient。OpenAI-compatible 仍请求
         // 原 OpenAI 兼容端点，body 与原 fetch 一致（同样零重试）；apiFormat 为
@@ -266,7 +276,15 @@ const DateApp: React.FC = () => {
             // 与私聊 (useChatAI.ts) 对齐，统一带 8000。
             max_tokens: 8000,
             stream: apiConfig.stream ?? false,
-        }, { maxRetries: 0 });
+        }, { maxRetries: 0 }).catch(error => {
+            const code = classifyReplyError(error, 'REQUEST');
+            if (!actor || (code !== 'CONTEXT' && code !== 'SIZE')) throw error;
+            const alreadyCompact = compactMeetings.current.has(actor.id);
+            compactMeetings.current.add(actor.id);
+            throw new Error(alreadyCompact
+                ? '精简后仍超过接口上限，请检查超长设定、附件或模型限制。'
+                : '输入超过接口上限。请重试一次，将精简本角色的上下文，保留原记录。');
+        });
         // 思考型渠道会把正文塞进 reasoning_content、content 留空——直接取 content
         // 会拿到空串且不报错：感知页黑屏卡死（无按钮可退），会话里则落库空消息。
         const content = extractContent(data);
@@ -438,6 +456,7 @@ const DateApp: React.FC = () => {
         setActiveCharacterId(c.id);
         setMode('peek');
         setPeekLoading(true);
+        setPeekError('');
         setPeekStatus('');
         setHasSavedOpening(false);
         trackEvent('进入见面感知页');
@@ -448,6 +467,7 @@ const DateApp: React.FC = () => {
             const emojis = await DB.getEmojis();
             const { messages } = DatePrompts.buildPeekPayload({
                 char: c,
+                replyBudget: dateBudget(c.id),
                 trace: isApiRequestCaptureArmed() ? new PeekTrace() : undefined,
                 userProfile,
                 allMsgs: preparedMsgs,
@@ -460,7 +480,7 @@ const DateApp: React.FC = () => {
             setPeekStatus(content);
 
         } catch (e: any) {
-            setPeekStatus(`(无法感知状态: ${e.message})`);
+            setPeekError(e?.message || '未能获取角色状态，请重试。');
         } finally {
             setPeekLoading(false);
         }
@@ -551,6 +571,7 @@ const DateApp: React.FC = () => {
         const { messages } = await DatePrompts.buildSessionPayload({
             char,
             userProfile,
+            replyBudget: dateBudget(char.id),
             allMsgs: preparedAllMsgs,
             emojis,
             userText: text,
@@ -596,6 +617,7 @@ const DateApp: React.FC = () => {
         if (lastMsg.metadata?.isOpening === true) {
             const { messages } = DatePrompts.buildPeekPayload({
                 char,
+                replyBudget: dateBudget(char.id),
                 trace: isApiRequestCaptureArmed() ? new PeekTrace() : undefined,
                 userProfile,
                 allMsgs: preparedValidMsgs,
@@ -627,6 +649,7 @@ const DateApp: React.FC = () => {
         const { messages } = await DatePrompts.buildSessionPayload({
             char,
             userProfile,
+            replyBudget: dateBudget(char.id),
             allMsgs: trimHistoryThrough(preparedValidMsgs, lastUserMsg.id),
             emojis,
             userText: lastUserMsg.content,
@@ -1378,7 +1401,7 @@ const DateApp: React.FC = () => {
                     以前这里什么都不渲染，页面只剩角色名的纯黑屏，连退出按钮都没有 */}
                 {!peekLoading && !peekStatus && (
                     <div className="flex-1 flex flex-col items-center justify-center gap-8 -mt-20 z-10 animate-fade-in">
-                        <p className="text-sm font-light text-neutral-500 italic tracking-widest">未能感知到 {char.name} 的状态</p>
+                        <p role="alert" className="px-8 text-sm text-neutral-300 text-center break-words">{peekError || `未能感知到 ${char.name} 的状态`}</p>
                         <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char); }} className="h-12 px-10 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm active:scale-95 transition-transform hover:bg-neutral-200">重新感知</button>
                         <button onClick={handleBack} className="text-[10px] text-neutral-600 font-medium tracking-wider hover:text-neutral-400 transition-colors">悄悄离开</button>
                     </div>

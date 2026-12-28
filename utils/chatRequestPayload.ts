@@ -13,6 +13,7 @@
  */
 
 import type { CharacterProfile, UserProfile, GroupProfile, Emoji, EmojiCategory, Message, RealtimeConfig, TranslationConfig, VisionApiConfig } from '../types';
+import { excerpt, fitDepthEntries, fitReplyHistory, type ReplyBudget } from './replyBudget';
 import { ChatPrompts, detectChatModeTransition } from './chatPrompts';
 import { injectMemoryPalace } from './memoryPalace/pipeline';
 import { buildHtmlPrompt } from './htmlPrompt';
@@ -52,6 +53,7 @@ export interface UserListeningContext {
 }
 
 export interface BuildChatPayloadInput {
+    replyBudget?: ReplyBudget;
     char: CharacterProfile;
     userProfile: UserProfile;
     groups: GroupProfile[];
@@ -352,6 +354,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         recentTrackSwitch,
         listenTogetherElapsedSec,
         {
+            ...(input.replyBudget ? { replyBudget: input.replyBudget } : {}),
             ...(input.timelyByWorker || returningFromMode ? {
                 timelyByWorker: input.timelyByWorker === true,
                 returningFromMode: returningFromMode || undefined,
@@ -360,7 +363,9 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         },
     );
     let systemPrompt = parts.stable;
-    let volatileTail = parts.volatileState;
+    let volatileTail = input.replyBudget
+        ? excerpt(parts.volatileState, input.replyBudget === 'compact' ? 4000 : 18000)
+        : parts.volatileState;
 
     // ── 4. 双语指令注入 ───────────────────────────────────
     const sourceLang = normalizeTranslationLangLabel(translationConfig?.sourceLang);
@@ -421,7 +426,10 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     );
 
     // ── 8. 剥离历史里旧的双语标签（stripImages 时先压平 image_url → 纯文本占位） ──
-    const cleanedApiMessages = cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : apiMessages);
+    const cleanedApiMessages = fitReplyHistory(
+        cleanApiMessages(input.stripImages ? flattenImageContentParts(apiMessages) : apiMessages),
+        input.replyBudget, true,
+    );
     const resolvedWorldbookEntries = resolveWorldbookEntries(
         getEffectiveMountedWorldbooks(char),
         cleanedApiMessages,
@@ -430,7 +438,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     );
     const messagesWithWorldbookDepth = injectWorldbookDepthEntries(
         cleanedApiMessages,
-        resolvedWorldbookEntries.filter(entry => entry.position === 4),
+        fitDepthEntries(resolvedWorldbookEntries.filter(entry => entry.position === 4), input.replyBudget),
     );
 
     // ── 9. 跨 App 时间连续性（当前时钟之后、各类临时模式之前） ──
@@ -501,10 +509,13 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // 「关于对方的表达」+「回到你自己」必须是易变尾段的最后内容：修复旧版把双语/HTML/
     // 思考链/点单块拼在钢印之后、模型开口前最后读到的是格式说明书的问题。
     const recallTopic = chatHistory.filter(m => m.type === 'text').slice(-3).map(m => m.content).join(' ');
-    volatileTail += await personalContext(char.id, recallTopic, {
+    const personalNotes = await personalContext(char.id, recallTopic, {
         includeDates: true,
         sinceId: (char.contextRangePolicyVersion || 0) >= 1 ? char.contextUserStartMessageId : char.hideBeforeMessageId,
     }).catch(() => '');
+    volatileTail += input.replyBudget
+        ? excerpt(personalNotes, input.replyBudget === 'compact' ? 1500 : 8000)
+        : personalNotes;
     volatileTail += parts.recencyTail + NORMAL_CHAT_STYLE;
 
     // 结构：[稳定 system] + [历史消息] + [易变状态 system] (+ 末尾 reminder)。

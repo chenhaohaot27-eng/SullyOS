@@ -55,7 +55,7 @@ import { appendInstantTraceEntry } from '../utils/instantTraceLog';
 import { AMSG2_TOOLS, AMSG2_TOOL_NAMES, createAmsg2ToolSession, executeAmsg2Tool, isAmsg2GlobalReady } from '../utils/amsg2ToolBridge';
 import { shouldSendThinkingParams } from '../utils/thinkingGate';
 import { buildClaudeProxyCompatibilityBody, shouldRetryClaudeProxyCompatibility } from '../utils/claudeProxyCompat';
-import { tokenmarketTurns, isTokenmarketChat, requestWithTokenmarketSignatureRecovery, TokenmarketSignatureError } from '../utils/tokenmarketSignatureRecovery';
+import { tokenmarketTurns, isTokenmarketChat, isTokenmarketGemini, requestWithTokenmarketSignatureRecovery, TokenmarketSignatureError } from '../utils/tokenmarketSignatureRecovery';
 import { routeMiniAppToolCall } from '../utils/miniAppToolRoute';
 import { applyEmotionEvalRaw, extractAssistantText } from '../utils/emotionApply';
 import { announceChatGen, CHAT_GEN_EVENTS } from '../utils/chatGenEvents';
@@ -65,7 +65,10 @@ import {
     computeContextRangeSnapshot,
     getMemoryPalaceHighWaterMarkForContext,
     loadCharacterContextRange,
+    loadShortReplyRange,
+    shortReplyRange,
 } from '../utils/chatContextRange';
+import { classifyReplyError, hasNewAssistantReply, isReplyDiagnostic, setReplyIssue, type ReplyStage } from '../utils/chatReplyIssue';
 import { loadContinuitySnapshot } from '../utils/continuityContext';
 
 // ─── 云端情绪评估的安全网定时器（模块级，按角色）───
@@ -744,7 +747,7 @@ export const useChatAI = ({
             temperature?: number;
         },
         onInstantPosted?: () => void,
-        opts?: { skipEmotionInjection?: boolean },
+        opts?: { skipEmotionInjection?: boolean; shortHistory?: boolean },
     ) => {
         // 早退路径也要熄「发送准备中」灯: caller (Chat.tsx) 是先 setInstantSendingActive(true)
         // 再调 triggerAI 的, 这里 return 掉而不通知的话指示灯会永远亮着。
@@ -762,6 +765,9 @@ export const useChatAI = ({
             ? { ...char, buffInjection: '', activeBuffs: [] }
             : char;
 
+        const short = !!opts?.shortHistory;
+        let stage: ReplyStage = 'PREPARE';
+        setReplyIssue(char.id, null);
         setIsTyping(true);
         setStreamingBubbles([]);
         setStreamingThinking('');
@@ -770,9 +776,6 @@ export const useChatAI = ({
         // 一起销毁，但这个异步闭包会继续跑完并落库——横幅靠 window 事件与组件生命周期
         // 解耦，用户切走 Chat 也能看到生成还活着。finally 里派发 end（两条路径都经过）。
         announceChatGen(CHAT_GEN_EVENTS.replyStart, { charId: char.id, charName: char.name });
-
-        // Keep the Service Worker alive while we make potentially long AI calls
-        await KeepAlive.start();
 
         // 本轮的 amsg2 工具会话：角色一轮里可能连着排/取消多个任务，任务清单要在这一轮内
         // 累加，所以由 session 兜住最新 config，别从 char 快照上读写（char 是生成开始的
@@ -805,6 +808,7 @@ export const useChatAI = ({
         };
 
         try {
+            await KeepAlive.start();
             // ── 分段计时（从用户发送到 API 发出）──
             const perfSendT0 = performance.now();
             const perfStages: Record<string, number> = {};
@@ -818,22 +822,31 @@ export const useChatAI = ({
             // adaptive 从 HWM 之后开始；manual 忽略 HWM 读取最近 N 条完整原文；
             // 用户断点只可在最大范围内继续收窄，越界后自动失效。
             const contextRange = char.id
-                ? await stageT('dbHistory', loadCharacterContextRange(char).catch(e => {
+                ? await stageT('dbHistory', (short ? loadShortReplyRange(char) : loadCharacterContextRange(char)).catch(e => {
                     console.error('Failed to load context range from DB, using React state:', e);
                     // 即便 DB 读取失败，降级路径也必须继续遵守水位线/拉杆硬上限，不能把 React
                     // 缓存里的更早消息意外送回模型。
-                    return computeContextRangeSnapshot(
+                    return (short ? shortReplyRange : computeContextRangeSnapshot)(
                         currentMsgs,
                         char,
                         getMemoryPalaceHighWaterMarkForContext(char.id),
                     );
                 }))
                 : null;
-            if (contextRange?.userBreakpointExpired && updateCharacter) {
+            if (!short && contextRange?.userBreakpointExpired && updateCharacter) {
                 updateCharacter(char.id, { contextUserStartMessageId: undefined });
             }
             const fullHistory = contextRange?.messages || null;
-            const contextMsgs = fullHistory || currentMsgs;
+            const contextMsgs = (fullHistory || currentMsgs).filter(m => !isReplyDiagnostic(m));
+            if (short) {
+                const lastTurn = [...contextMsgs].reverse().find(m =>
+                    (m.role === 'user' || m.role === 'assistant') && m.metadata?.source !== 'date'
+                    && m.metadata?.source !== 'call' && m.metadata?.source !== 'story_theater');
+                if (lastTurn?.role !== 'user') {
+                    setReplyIssue(char.id, 'NO_INPUT', true);
+                    return;
+                }
+            }
             const limit = Math.max(1, fullHistory ? fullHistory.length : (char.contextLimit || 500));
             if (fullHistory) {
                 console.log(`📊 [Context] Loaded ${fullHistory.length} msgs from DB (React state had ${currentMsgs.length}, mode=${contextRange?.mode}, maxStart=${contextRange?.maxRangeStartMessageId ?? 'none'}, effectiveStart=${contextRange?.effectiveStartMessageId ?? 'none'})`);
@@ -962,7 +975,8 @@ export const useChatAI = ({
             const payload = await stageT('payload', buildChatRequestPayload({
                 char: charForGen, userProfile, groups, emojis, categories,
                 historyMsgs: contextMsgs,
-                recentMsgsHint: currentMsgs,
+                recentMsgsHint: short ? contextMsgs : currentMsgs.filter(m => !isReplyDiagnostic(m)),
+                replyBudget: short ? 'compact' : isTokenmarketGemini(effectiveApi) ? 'standard' : undefined,
                 contextLimit: limit,
                 realtimeConfig,
                 innerState: skipEmotionInjection ? undefined : (evolvedNarrative || undefined),
@@ -1327,6 +1341,7 @@ export const useChatAI = ({
                 if (amsg2ToolsInjected) {
                     appendInstantTraceEntry({ ts: new Date().toISOString(), event: AMSG2_SUPPRESSED_TRACE });
                 }
+                stage = 'CLOUD';
                 const instantResult = await sendInstantPushAndAwaitReply({
                     contactName: char.name,
                     messages: fullMessages as InstantPushPayload['messages'],
@@ -1354,6 +1369,7 @@ export const useChatAI = ({
                     //
                     // 'cancelled' = pagehide / signal abort, caller 自己取消的, 不弹错。
                     const errMsg = instantResult.error || '未知错误';
+                    setReplyIssue(char.id, classifyReplyError(errMsg, 'CLOUD'), short);
                     if (showError && instantResult.diagnostics) {
                         showError(
                             'Instant Push 发送失败',
@@ -1397,6 +1413,7 @@ export const useChatAI = ({
                 const amsg2NoticesBlock = amsg2ToolsInjected && amsg2Notices.length
                     ? buildAmsg2NoticesText(amsg2Notices, resolveCharTimeZone(char), userProfile.name)
                     : null;
+                stage = 'CLOUD';
                 const instantChatResult = await sendInstantChatTurn({
                     char,
                     // 云端要发给模型的就是本地这一份，一个字不改（见 fire_pack 的 chat 段）。
@@ -1447,6 +1464,7 @@ export const useChatAI = ({
                     // 没发出去就是没发出去：明确落一条系统消息 + 弹错，用户可以直接重发。
                     // **绝不静默退回本地生成** —— 静默分流那种查无可查的坑踩过一次就够了。
                     const reason = instantChatResult.error || '未知错误';
+                    setReplyIssue(char.id, classifyReplyError(reason, 'CLOUD'), short);
                     await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[${reason}]` });
                     setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
                     if (showError) showError('即时对话发送失败', reason);
@@ -1517,6 +1535,7 @@ export const useChatAI = ({
                 startAmsgChatPresence(char.id, getLastRealUserMessageAt(contextMsgs));
             }
 
+            stage = 'REQUEST';
             let data: any;
             try {
                 data = await requestWithTokenmarketSignatureRecovery(
@@ -1971,11 +1990,12 @@ export const useChatAI = ({
             // 交接前预览一直挂着，交接后 instantRender 秒速回填，视觉上是"预览定格成正式消息"。
             let previewHandedOver = false;
             const previewHandoverIds = new Set<number>();
-            const previewBaselineMaxId = contextMsgs.reduce(
-                (maxId, message) => Math.max(maxId, message.id),
-                Number.NEGATIVE_INFINITY,
-            );
+            stage = 'PROCESS';
+            let delivered = false;
+            const latestId = (max: number, m: Message) => m.charId === char.id ? Math.max(max, m.id) : max;
+            const previewBaselineMaxId = currentMsgs.reduce(latestId, contextMsgs.reduce(latestId, 0));
             const setMessagesWithPreviewHandover = (msgs: Message[]) => {
+                delivered ||= hasNewAssistantReply(msgs, char.id, previewBaselineMaxId);
                 const newlyHandedOverIds = findNewStreamPreviewHandoverIds(
                     msgs,
                     latestStreamPreviewBubbles,
@@ -2048,6 +2068,11 @@ export const useChatAI = ({
                 directives: [],
             });
 
+            if (!delivered) {
+                // Action-only output can legitimately change state. Never replay it automatically.
+                setReplyIssue(char.id, 'EMPTY', short);
+                return;
+            }
             // 本地路径回复已全部落库。OSContext 监听这个事件 bump lastMsgTimestamp——
             // 当前挂载的 Chat（可能是切走又切回后新 mount 的实例，本闭包的 setMessages
             // 对它已失效）会重新 reloadMessages；用户不在该会话时补未读 + toast。
@@ -2064,22 +2089,26 @@ export const useChatAI = ({
             }
 
         } catch (e: any) {
-            // 注意: 这个 catch 兜的是「拿到 API 响应之后」的整条后处理管线 (applyAssistantPostProcessing,
-            // 13 步)。这里抛错多半不是网络问题, 而是解析/正则/落库异常。别再叫"连接中断"误导排查。
-            const errMsg = e?.message || String(e);
-            // 瑞一杯模式下报错: 大概率是聊天模型/中转不支持 function calling(tools) → 带 tools 一发就 400。
-            // 在 APK 里看不到控制台, 这里把完整原因 + 解法存成可读消息, 方便排查。
-            if (e instanceof TokenmarketSignatureError) {
-                addToast(errMsg, 'error');
-            } else if (luckinChatRef?.current?.active && /\b400\b|tool|function[_\s-]?call/i.test(errMsg)) {
-                await DB.saveMessage({
-                    charId: char.id, role: 'system', type: 'text',
-                    content: `[瑞一杯失败] ${errMsg}\n\n大概率是你当前聊天用的「模型/中转」不支持函数调用(function calling / tools)——瑞一杯靠角色自己调工具点单, 模型不支持就会直接报 400。\n解决: 换一个支持 tools 的模型/中转 (如官方 OpenAI / Claude / 多数主流中转)。\n另外确认: APK 是全新存储, 你的聊天 API 配置(密钥/地址/模型)在 APK 里填好了吗?`,
-                });
-            } else {
-                await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[回复处理失败: ${errMsg}]` });
+            // Report before touching IndexedDB: even a failed write or hidden log needs a visible explanation.
+            setReplyIssue(char.id, classifyReplyError(e, stage), short);
+            try {
+                const errMsg = e?.message || String(e);
+                // 瑞一杯模式下报错: 大概率是聊天模型/中转不支持 function calling(tools) → 带 tools 一发就 400。
+                // 在 APK 里看不到控制台, 这里把完整原因 + 解法存成可读消息, 方便排查。
+                if (e instanceof TokenmarketSignatureError) {
+                    addToast(errMsg, 'error');
+                } else if (luckinChatRef?.current?.active && /\b400\b|tool|function[_\s-]?call/i.test(errMsg)) {
+                    await DB.saveMessage({
+                        charId: char.id, role: 'system', type: 'text',
+                        content: `[瑞一杯失败] ${errMsg}\n\n大概率是你当前聊天用的「模型/中转」不支持函数调用(function calling / tools)——瑞一杯靠角色自己调工具点单, 模型不支持就会直接报 400。\n解决: 换一个支持 tools 的模型/中转 (如官方 OpenAI / Claude / 多数主流中转)。\n另外确认: APK 是全新存储, 你的聊天 API 配置(密钥/地址/模型)在 APK 里填好了吗?`,
+                    });
+                } else {
+                    await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[回复处理失败: ${errMsg}]` });
+                }
+                setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
+            } catch {
+                console.warn('[Chat] Could not save the error notice');
             }
-            setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
         } finally {
             KeepAlive.stop();
             setIsTyping(false);
