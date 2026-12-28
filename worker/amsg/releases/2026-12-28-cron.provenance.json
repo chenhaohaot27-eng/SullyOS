@@ -1,0 +1,29 @@
+{
+  "base": {
+    "version": "2026-11-28",
+    "fileName": "amsg-worker-2026-11-28.bundle.js",
+    "sha256": "3523da5c27d66dfe3958dfc27fdad461544138688c896cc9bba965da36dd5c55",
+    "channel": "lemuria-amsg",
+    "schemaProtocol": "3.2.0-lease-token",
+    "fullSourceAvailable": false
+  },
+  "release": {
+    "version": "2026-12-28",
+    "fileName": "amsg-worker-2026-12-28.bundle.js",
+    "sha256": "08413bb229f561b9d3334225a92f55127db27e54494d4b6107cf0743141f5949",
+    "channel": "lemuria-amsg",
+    "schemaProtocol": "3.2.0-lease-token"
+  },
+  "patch": "worker/amsg/releases/2026-12-28-cron.patch",
+  "changes": [
+    "Check the active queues every minute. Stagger housekeeping with a 15-minute rotation.",
+    "Fall back to the previous schedule on probe failure or rescue mode.",
+    "Use manual redirect handling for the pinned download. Redirects and mismatched digests remain rejected."
+  ],
+  "reproduce": [
+    "cp public/amsg-worker-2026-11-28.bundle.js public/amsg-worker-2026-12-28.bundle.js",
+    "git apply --check worker/amsg/releases/2026-12-28-cron.patch",
+    "git apply worker/amsg/releases/2026-12-28-cron.patch",
+    "sha256sum public/amsg-worker-2026-12-28.bundle.js"
+  ]
+}

@@ -2974,8 +2974,17 @@ export const ActiveMsgClient = {
 
   async getCapabilities(): Promise<{ serverVersion: string; features: string[] } | null> {
     const globalConfig = await ensureWorkerReady();
-    const client = createClient(globalConfig);
-    return client.getCapabilities();
+    // The private Worker checks the owner ID as well as the client token.
+    // Use the same authenticated headers as the /config-check request.
+    const { status, body } = await fetchWithAuthRaw(
+      'capabilities', globalConfig,
+      { method: 'GET', cache: 'no-store', redirect: 'error' }, '功能探测',
+    );
+    if (status !== 200 || body?.success === false) return null;
+    const result = body?.data ?? body;
+    if (typeof result?.serverVersion !== 'string' || !Array.isArray(result.features)
+      || !result.features.every((item: unknown) => typeof item === 'string')) return null;
+    return { serverVersion: result.serverVersion, features: result.features };
   },
 
   /**

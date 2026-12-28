@@ -1,7 +1,7 @@
 {
-  "version": "2026-11-28",
-  "fileName": "amsg-worker-2026-11-28.bundle.js",
-  "sha256": "3523da5c27d66dfe3958dfc27fdad461544138688c896cc9bba965da36dd5c55",
+  "version": "2026-12-28",
+  "fileName": "amsg-worker-2026-12-28.bundle.js",
+  "sha256": "08413bb229f561b9d3334225a92f55127db27e54494d4b6107cf0743141f5949",
   "channel": "lemuria-amsg",
   "schemaProtocol": "3.2.0-lease-token"
 }

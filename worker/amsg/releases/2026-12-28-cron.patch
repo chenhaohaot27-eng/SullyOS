@@ -1,0 +1,190 @@
+diff --git a/public/amsg-worker-2026-12-28.bundle.js b/public/amsg-worker-2026-12-28.bundle.js
+index 4f7ada8..adcdcbc 100644
+--- a/public/amsg-worker-2026-12-28.bundle.js
++++ b/public/amsg-worker-2026-12-28.bundle.js
+@@ -7058,21 +7058,21 @@ function resolveClaimLeaseMs(ctx) {
+ async function deriveSerializeGroup(userKey, rawKey) {
+   return bytesToBase64Url(await hmacSha256(utf8(userKey), utf8(rawKey)));
+ }
+-async function runScheduledTick(ctx) {
++async function runScheduledTick(ctx, plan = null) {
+   try {
+-    const tasks = await ctx.db.getPendingTasks(50);
++    const tasks = !plan || plan.messages ? await ctx.db.getPendingTasks(50) : [];
+     return await deliverTasks(ctx, tasks);
+   } finally {
+-    await runTickCleanup(ctx);
++    await runTickCleanup(ctx, plan?.slot);
+   }
+ }
+-async function runTickCleanup(ctx) {
+-  try {
++async function runTickCleanup(ctx, slot) {
++  if (slot == null || slot === 1) try {
+     await ctx.db.cleanupOldTasks(7);
+   } catch (error) {
+     console.warn("[amsg-server] cleanupOldTasks \u5931\u8D25\uFF08\u5DF2\u5FFD\u7565\uFF09:", error && error.message);
+   }
+-  if (typeof ctx.db.cleanupOutbox === "function") {
++  if ((slot == null || slot === 2) && typeof ctx.db.cleanupOutbox === "function") {
+     try {
+       await ctx.db.cleanupOutbox({
+         ackedBeforeMs: Date.now() - 7 * 24 * 60 * 60 * 1e3,
+@@ -7082,7 +7082,7 @@ async function runTickCleanup(ctx) {
+       console.warn("[amsg-server] cleanupOutbox \u5931\u8D25\uFF08\u5DF2\u5FFD\u7565\uFF09:", error && error.message);
+     }
+   }
+-  await cleanupExpiredClientState(ctx);
++  if (slot == null || slot === 3) await cleanupExpiredClientState(ctx);
+ }
+ async function cleanupExpiredClientState(ctx) {
+   if (typeof ctx.db.cleanupClientState !== "function") return;
+@@ -12430,7 +12430,7 @@ function createSingleUserCloudflareWorker(buildConfig, options = {}) {
+       return internalErrorResponse(cors, cause);
+     }
+   }
+-  async function scheduled(event, env) {
++  async function scheduled(event, env, plan = null) {
+     let cfg;
+     try {
+       cfg = await resolveConfig(env);
+@@ -12441,6 +12441,7 @@ function createSingleUserCloudflareWorker(buildConfig, options = {}) {
+       return { ok: false, cause };
+     }
+     const runCleanup = async () => {
++      if (plan && !plan.cloud) return {};
+       try {
+         await resumeCloudDataCleanups(buildTickContext(cfg));
+         return {};
+@@ -12462,7 +12463,7 @@ function createSingleUserCloudflareWorker(buildConfig, options = {}) {
+     }
+     let tick;
+     try {
+-      const summary = await runScheduledTick(buildTickContext(cfg));
++      const summary = await runScheduledTick(buildTickContext(cfg), plan);
+       tick = { ok: true, summary };
+     } catch (error) {
+       console.error("[amsg single-user] scheduled(): tick failed:", error && error.message);
+@@ -14933,7 +14934,7 @@ function buildScheduledPush(message, build, extraMeta, bannerBody) {
+ }
+ 
+ // utils/amsgBundleVersion.ts
+-var AMSG_BUNDLE_VERSION = "2026-11-28";
++var AMSG_BUNDLE_VERSION = "2026-12-28";
+ var BUNDLE_VERSION_PATTERN = /^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?$/;
+ var compareBundleVersions = (a, b) => {
+   const left = BUNDLE_VERSION_PATTERN.exec(a);
+@@ -16827,7 +16828,8 @@ async function fetchLatestBundle(env = {}) {
+     res = await fetch(bundleFetchUrl(url), {
+       headers: { "User-Agent": "sullyos-amsg-self-update" },
+       cache: "no-store",
+-      redirect: "error"
++      // Cloudflare accepts manual on older compatibility dates. Never follow a redirect.
++      redirect: "manual"
+     });
+   } catch (err6) {
+     return { ok: false, message: `\u53D6\u4E0D\u5230\u6700\u65B0\u4EE3\u7801\uFF1A${err6.message}` };
+@@ -17335,7 +17337,7 @@ async function runImageGenCronPass(deps, owner) {
+   const now = deps.now ?? Date.now;
+   let ran = 0;
+   try {
+-    await ensureImageTables(deps.env.DB);
++    if (!deps.cronPlan) await ensureImageTables(deps.env.DB);
+     await store.expireStaleRunning(now());
+     for (const task of await store.listDueTasks(now(), IMAGE_BATCH_LIMIT, owner)) {
+       await runImageTask(task.task_id, task.user_id, deps);
+@@ -17345,6 +17347,7 @@ async function runImageGenCronPass(deps, owner) {
+     console.warn("[image-gen] \u961F\u5217\u5904\u7406\u5931\u8D25\uFF0C\u8DF3\u8FC7\u672C\u8F6E\u6E05\u7406\u3002");
+     return { ran, expired: 0 };
+   }
++  if (deps.cronPlan && deps.cronPlan.slot !== 5) return { ran, expired: 0 };
+   let expired = 0;
+   try {
+     expired = await store.deleteExpired(now());
+@@ -17541,9 +17544,9 @@ async function routeLemuriaImageGen(request, pathname, env, respond, ownerVerifi
+   }
+   return error(405, "METHOD_NOT_ALLOWED", "\u751F\u56FE\u8DEF\u7531\u4E0D\u652F\u6301\u8BE5\u8BF7\u6C42\u65B9\u6CD5\u3002");
+ }
+-async function runLemuriaImageGenCron(env) {
++async function runLemuriaImageGenCron(env, cronPlan = null) {
+   if (!imageConfigured(env) || !env.AMSG_SERVER_TOKEN?.trim()) return;
+-  await runImageGenCronPass({ env, store: createD1ImageStore(env.DB) }, env.AMSG_IMAGE_OWNER_ID?.trim());
++  await runImageGenCronPass({ env, cronPlan, store: createD1ImageStore(env.DB) }, env.AMSG_IMAGE_OWNER_ID?.trim());
+ }
+ 
+ // utils/amsgTickReport.ts
+@@ -23141,6 +23144,40 @@ var readServerVersion = async (request, env) => {
+     return null;
+   }
+ };
++// Lemuria cron 2026-12-28. One read for the idle path. This is a hint,
++// never a lease: the normal handlers still recheck and claim every job.
++async function lemuriaCronPlan(event, env) {
++  if (isRescueActive(env)) return null;
++  const now = Date.now();
++  const slot = Math.floor((event?.scheduledTime || now) / 60000) % 15;
++  const image = imageConfigured(env) && Boolean(env.AMSG_SERVER_TOKEN?.trim());
++  const db = env.DB;
++  const iso = new Date(now).toISOString();
++  try {
++    const row = await db.prepare(`SELECT
++      EXISTS(SELECT 1 FROM scheduled_messages WHERE status='pending'
++        AND next_send_at<=?1 AND (lease_until IS NULL OR lease_until<=?1)
++        AND (retry_after IS NULL OR retry_after<=?1)) AS messages,
++      EXISTS(SELECT 1 FROM cloud_data_work WHERE kind='operation' AND next_run_at<=?2) AS operations,
++      ${image ? `(EXISTS(SELECT 1 FROM image_tasks WHERE status='queued' AND created_at<=?2 AND user_id=?3)
++        OR EXISTS(SELECT 1 FROM image_tasks WHERE status='running' AND lease_until<?2))` : "0"} AS images,
++      (SELECT value FROM worker_diagnostics WHERE key='schema_ensured') AS schemaInfo,
++      (SELECT value FROM worker_diagnostics WHERE key='rescue_episode') AS rescueInfo,
++      (SELECT value FROM worker_diagnostics WHERE key='self_update') AS updateInfo`)
++      .bind(iso, now, ...(image ? [env.AMSG_IMAGE_OWNER_ID.trim()] : [])).first();
++    if (!row || JSON.parse(row.schemaInfo || "null")?.ensuredFor !== SCHEMA_VERSION) return null;
++    if (row.rescueInfo && JSON.parse(row.rescueInfo)?.endedAt == null) return null;
++    const last = row.updateInfo ? parseAmsgSelfUpdateState(JSON.parse(row.updateInfo)) : null;
++    return {
++      slot, messages: !!row.messages, cloud: !!row.operations || slot === 4,
++      images: image && (!!row.images || slot === 5),
++      update: !!env.CF_API_TOKEN?.trim() && (!last || now - Date.parse(last.lastCheckAt) >= AUTO_UPDATE_CRON_INTERVAL_MS)
++    };
++  } catch {
++    // Old schemas and read failures must not suppress a tick.
++    return null;
++  }
++}
+ var src_default = {
+   async fetch(request, env, ctx) {
+     const pathname = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+@@ -23427,9 +23464,10 @@ var src_default = {
+       console.error(`[amsg] \u5B9A\u65F6\u4EFB\u52A1\u6574\u8F6E\u8DF3\u8FC7\uFF1A${report.message}`);
+       return;
+     }
+-    await observeRescueQuietly(env, rescueDeps(env));
++    const plan = await lemuriaCronPlan(event, env);
++    if (!plan) await observeRescueQuietly(env, rescueDeps(env));
+     await runScheduledAfterUpdate(
+-      () => runAutoUpdate(env, env.DB, {
++      () => plan && !plan.update ? undefined : runAutoUpdate(env, env.DB, {
+         source: "cron",
+         scriptName: env.CF_SCRIPT_NAME?.trim() || null
+       }),
+@@ -23438,11 +23476,16 @@ var src_default = {
+           console.warn("[amsg:rescue] \u6551\u63F4\u6A21\u5F0F\u5F00\u7740\uFF0C\u8FD9\u4E00\u8DF3\u4E0D\u6295\u9012\u3001\u4E0D\u6E05\u7406");
+           return;
+         }
+-        await ensureSchemaOnce(env.DB, SCHEMA_VERSION, () => upstream.ensureSchema(env));
+-        const outcome = await upstream.scheduled(event, env);
+-        await recordTickOutcome(env.DB, outcome);
++        if (!plan || plan.update) await ensureSchemaOnce(env.DB, SCHEMA_VERSION, () => upstream.ensureSchema(env));
++        if (!plan || plan.messages || plan.cloud || (plan.slot >= 1 && plan.slot <= 3)) {
++          const outcome = await upstream.scheduled(event, env, plan);
++          await recordTickOutcome(env.DB, outcome);
++        }
+         try {
+-          await runLemuriaImageGenCron(env);
++          if (!plan || plan.images) await runLemuriaImageGenCron(env, plan);
++          if (plan?.slot === 6 && imageConfigured(env) && env.AMSG_SERVER_TOKEN?.trim()) {
++            await ensureImageTables(env.DB);
++          }
+         } catch (error) {
+           console.warn("[amsg] \u4E91\u7AEF\u751F\u56FE\u961F\u5217\u5904\u7406\u5931\u8D25", error);
+         }

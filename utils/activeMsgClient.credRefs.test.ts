@@ -16,7 +16,6 @@ const { reiClient } = vi.hoisted(() => ({
   reiClient: {
     init: vi.fn(),
     putClientState: vi.fn(),
-    getCapabilities: vi.fn(),
     putLlmCredentials: vi.fn(),
     deleteLlmCredentials: vi.fn(),
     _encrypt: vi.fn(),
@@ -83,7 +82,6 @@ beforeEach(() => {
   reiClient.putClientState.mockReset().mockResolvedValue({ success: true });
   reiClient.putLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { upserted: 1 } });
   reiClient.deleteLlmCredentials.mockReset().mockResolvedValue({ success: true, data: { deleted: 3 } });
-  reiClient.getCapabilities.mockReset().mockResolvedValue({ serverVersion: '2.6.0-next.17', features: [] });
   reiClient._encrypt.mockReset().mockImplementation(async (json: string) => {
     capturedPayloads.push(JSON.parse(json));
     return { iv: 'iv', authTag: 'tag', encryptedData: 'enc' };
@@ -326,19 +324,32 @@ describe('即时对话的凭据与情绪评估', () => {
 });
 
 describe('能力探测', () => {
-  it('features 有 llm-credentials → 存 true；没有 → 存 false', async () => {
-    reiClient.getCapabilities.mockResolvedValue({ serverVersion: '2.6.0-next.17', features: ['llm-credentials'] });
-    await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(true);
-
-    reiClient.getCapabilities.mockResolvedValue({ serverVersion: '2.6.0-next.16', features: ['client-state'] });
-    await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(false);
+  it('沿用本人 ID 和口令请求私有 Worker，只信任成功响应', async () => {
+    globalConfig.serverToken = 'fixture-only';
+    try {
+      scheduleResponses = [
+        { status: 200, body: { success: true, serverVersion: '2.6.0-next.17', features: ['llm-credentials'] } },
+        { status: 200, body: { success: true, serverVersion: '2.6.0-next.16', features: ['client-state'] } },
+        { status: 403, body: { success: false, features: ['llm-credentials'] } },
+      ];
+      await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(true);
+      const [url, init] = vi.mocked(fetch).mock.calls[0];
+      expect(url).toBe(globalConfig.workerUrl + '/capabilities');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('X-User-Id')).toBe(TEST_USER_ID);
+      expect(headers.get('X-Client-Token')).toBe('fixture-only');
+      expect(init?.redirect).toBe('error');
+      await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(false);
+      await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(false);
+    } finally {
+      globalConfig.serverToken = '';
+    }
   });
 
-  it('老 worker 没有这个端点（null）/ 探测抛错 → 一律 false', async () => {
-    reiClient.getCapabilities.mockResolvedValue(null);
+  it('兼容没有能力端点的旧版和离线请求', async () => {
+    scheduleResponses = [{ status: 404, body: null }];
     await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(false);
-
-    reiClient.getCapabilities.mockRejectedValue(new Error('offline'));
+    vi.mocked(fetch).mockRejectedValueOnce(new Error('offline'));
     await expect(ActiveMsgClient.probeLlmCredentialsSupport()).resolves.toBe(false);
   });
 });
