@@ -39,75 +39,59 @@ interface LazySynthDeps {
     apiConfig?: APIConfig;
 }
 
-/** 语音回放：assets store 有音频直接放；没有且可惰性合成（spokenText + 角色 + TTS 配置）→ 现场合成。 */
-const useFavoriteAudio = (fav: MessageFavorite | null, lazySynth?: LazySynthDeps) => {
-    const [url, setUrl] = useState<string | null>(null);
-    const [loading, setLoading] = useState(false);
-    const objUrlRef = useRef<string | null>(null);
-
-    useEffect(() => {
-        setUrl(null);
-        const mediaRef = fav?.mediaRef;
-        if (!fav || fav.favoriteType !== 'voice' || !mediaRef) return;
-        let alive = true;
-        setLoading(true);
-        (async () => {
-            try {
-                const stored = await DB.getAssetRaw(mediaRef) as { blob?: Blob; remoteUrl?: string } | null;
-                if (!alive) return;
-                if (stored?.blob instanceof Blob) {
-                    const objUrl = URL.createObjectURL(stored.blob);
-                    objUrlRef.current = objUrl;
-                    setUrl(objUrl);
-                    return;
-                }
-                if (stored?.remoteUrl) {
-                    setUrl(stored.remoteUrl);
-                    return;
-                }
-                // ── 惰性合成回退（仅限旧版 lazySynth 标记的收藏）──
-                // 新版单句原声收藏（voice_frag_*）绝不允许重新合成：资产在就是原始音频，
-                // 资产丢了就显示失联——重新合成冒充原声是被明确禁止的。
-                const meta = fav.metadataSnapshot as { spokenText?: string; lazySynth?: boolean } | undefined;
-                const spokenText = typeof meta?.spokenText === 'string' ? meta.spokenText.trim() : '';
-                const { char, apiConfig } = lazySynth || {};
-                if (spokenText && meta?.lazySynth === true && char && apiConfig) {
-                    const { synthesizeSpeech, characterHasVoice } = await import('../utils/ttsRouter');
-                    if (!alive || !characterHasVoice(char, apiConfig)) return;
-                    const synthUrl = await synthesizeSpeech(spokenText, char, apiConfig);
-                    if (!alive || !synthUrl) return;
-                    setUrl(synthUrl);
-                    try {
-                        const blob = await (await fetch(synthUrl)).blob();
-                        await DB.saveAssetRaw(mediaRef, { blob });
-                    } catch { /* 写回失败不影响本次播放 */ }
-                }
-            } catch { /* 音频已失联且合成不可用 → 只显示文字 */ }
-            finally { if (alive) setLoading(false); }
-        })();
-        return () => {
-            alive = false;
-            if (objUrlRef.current) {
-                try { URL.revokeObjectURL(objUrlRef.current); } catch { /* ignore */ }
-                objUrlRef.current = null;
-            }
-        };
-    }, [fav?.id, fav?.mediaRef, fav?.favoriteType, lazySynth?.char?.id, lazySynth?.apiConfig?.baseUrl, lazySynth?.apiConfig?.apiKey]);
-
-    return { url, loading };
-};
-
+// Browsing a collection never contacts TTS. A new reading has its own key;
+ // it cannot satisfy an original-audio reference or replace an older recording.
 const FavoriteVoicePlayer: React.FC<{ fav: MessageFavorite; lazySynth?: LazySynthDeps }> = ({ fav, lazySynth }) => {
-    const { url, loading } = useFavoriteAudio(fav, lazySynth);
-    if (loading) return <div className="text-[10px] text-slate-400">正在取回音频…</div>;
-    if (!url) return <div className="text-[10px] text-amber-500/80">音频已失联，只留下文字回响</div>;
-    return <audio controls preload="none" src={url} className="w-full max-w-[260px] h-9" />;
+    const [url, setUrl] = useState('');
+    const [reading, setReading] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const current = useRef(0);
+    useEffect(() => () => { current.current++; }, [fav.id]);
+    useEffect(() => () => { if (url.startsWith('blob:')) URL.revokeObjectURL(url); }, [url]);
+    const meta = fav.metadataSnapshot;
+    const play = async (newReading: boolean) => {
+        const token = ++current.current;
+        setBusy(true);
+        setError('');
+        try {
+            const key = newReading ? 'voice_reading_' + fav.id : fav.mediaRef;
+            if (!key || meta?.mediaPending && !newReading) throw new Error();
+            let blob = (await DB.getAssetRaw(key))?.blob;
+            if (newReading && !blob && meta?.lazySynth && lazySynth?.char && meta.spokenText) {
+                const { synthesizeSpeech, characterHasVoice } = await import('../utils/ttsRouter');
+                const { char, apiConfig } = lazySynth;
+                if (!apiConfig || !characterHasVoice(char, apiConfig) || current.current !== token) throw new Error();
+                const src = await synthesizeSpeech(meta.spokenText, char, apiConfig);
+                if (!src) throw new Error();
+                const response = await fetch(src);
+                if (!response.ok) throw new Error();
+                blob = await response.blob();
+                if (blob.size) await DB.saveAssetRaw(key, { blob });
+            }
+            if (!(blob instanceof Blob) || !blob.size) throw new Error();
+            if (current.current === token) {
+                setUrl(URL.createObjectURL(blob));
+                setReading(newReading);
+            }
+        } catch {
+            if (current.current === token) setError(newReading ? '暂时无法朗读，请检查音色设置' : '原声缺失，文字仍可阅读');
+        } finally { if (current.current === token) setBusy(false); }
+    };
+    return <div className="text-xs space-y-2">
+        {meta?.mediaPending ? <span>原声待补档</span> : meta?.originalUnavailable || meta?.lazySynth
+            ? <span>未保存原声</span>
+            : <button disabled={busy} onClick={() => void play(false)}>载入原声</button>}
+        {meta?.lazySynth && <button disabled={busy} className="ml-2 underline" onClick={() => void play(true)}>另行朗读（新合成）</button>}
+        {error && <p role="status">{error}</p>}
+        {url && <><p>{reading ? '新合成朗读' : '收藏原声'}</p><audio controls preload="none" src={url} className="w-full max-w-[260px] h-9" /></>}
+    </div>;
 };
 
 const FavoriteImage: React.FC<{ mediaRef?: string }> = ({ mediaRef }) => {
     const resolved = useBlobRefUrl(mediaRef);
     const [full, setFull] = useState(false);
-    if (!mediaRef) return null;
+    if (!mediaRef) return <span className="text-xs">图片待补档</span>;
     return (
         <>
             <button onClick={() => setFull(true)} className="block max-w-[240px] active:scale-[0.98] transition-transform">

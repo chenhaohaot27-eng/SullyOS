@@ -1,4 +1,6 @@
+import { CandidateConnection } from '../components/CandidateConnection';
 
+import { configuredWindow, saveWindow } from '../utils/requestBudget';
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useOS } from '../context/OSContext';
 import { Capacitor } from '@capacitor/core';
@@ -469,7 +471,9 @@ const Settings: React.FC = () => {
   
   const [localKey, setLocalKey] = useState(apiConfig.apiKey);
   const [localUrl, setLocalUrl] = useState(apiConfig.baseUrl);
+  const [windowDraft,setWindowDraft]=useState('');
   const [localModel, setLocalModel] = useState(String(apiConfig.model || ''));
+  useEffect(()=>setWindowDraft(String(configuredWindow(localUrl,localModel) ?? '')),[localUrl,localModel]);
   const [localApiFormat, setLocalApiFormat] = useState<ChatApiFormat>(normalizeChatApiFormat(apiConfig.apiFormat));
   const [localStream, setLocalStream] = useState<boolean>(apiConfig.stream === true);
   const [localGeminiNonStream, setLocalGeminiNonStream] = useState<boolean>(apiConfig.geminiNonStream === true);
@@ -1085,6 +1089,8 @@ const Settings: React.FC = () => {
    * 想把改动存回预设，走预设那排的铅笔（弹窗里可一键填入当前配置）。
    */
   const handleSaveApi = () => {
+    try { saveWindow(normalizeApiBaseUrl(localUrl),normalizeApiModel(localModel),windowDraft); }
+    catch { addToast('模型窗口保存失败，请填写至少 1024 的整数或留空','error'); return; }
     const nextConfig = {
       apiKey: normalizeApiCredential(localKey),
       baseUrl: normalizeApiBaseUrl(localUrl),
@@ -2464,6 +2470,10 @@ const Settings: React.FC = () => {
                                     </button>
                                 </div>
                             )}
+                            <label className="block text-[10px] text-slate-500">模型上下文上限（含输出，按接口和模型在本机保存）
+                                <input type="number" min={1024} step={1} value={windowDraft} onChange={e=>setWindowDraft(e.target.value)}
+                                    placeholder="留空采用本地 128000 估算预算" className="mt-1 block w-full rounded-lg border p-2 text-xs"/>
+                            </label>
                             <div>
                                 <div className="flex items-center justify-between">
                                     <span className="text-[10px] text-slate-400">温度 (Temperature)</span>
@@ -2548,6 +2558,7 @@ const Settings: React.FC = () => {
                 >
                     {testingApi ? '测试中...' : '🧪 测试连接'}
                 </button>
+                <CandidateConnection presets={apiPresets} draft={draftApiSettings} />
                 <button type="button" onClick={runMatrix} disabled={matrixBusy.current || !!matrixSummary}
                     className="w-full py-2 text-sm text-primary disabled:opacity-50">
                     运行全部协议矩阵

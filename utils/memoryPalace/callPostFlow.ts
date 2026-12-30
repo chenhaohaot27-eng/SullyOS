@@ -12,12 +12,26 @@
  */
 import type { CharacterProfile } from '../../types';
 import { DB } from '../db';
+import { allowCallAndPushState } from '../individualMemory';
 import {
-    getMemoryPalaceHighWaterMark,
+    injectMemoryPalace, getMemoryPalaceHighWaterMark,
     mergePalaceFragmentsIntoMemories,
     processNewMessages,
 } from './pipeline';
 import { incrementDigestRound, runCognitiveDigestion } from './digestion';
+
+export async function prepareCallContext(actor:CharacterProfile, input:string,userName:string,interactionId:string) {
+    const profile={...actor,memoryPalaceInjection:'',roomPlatesInjection:''};
+    const since=(actor.contextRangePolicyVersion || 0)>=1 ? actor.contextUserStartMessageId : actor.hideBeforeMessageId;
+    const rows=(await DB.getRecentMessagesByCharId(actor.id,(actor.contextLimit || 500)+1))
+        .filter(m=>m.id>=(since || 0) && !m.groupId && m.charId===actor.id);
+    const [known]=await Promise.all([
+        allowCallAndPushState ? import('../livingWorld/knowledge')
+            .then(m=>m.knownContext(actor.id,rows,undefined,1500,since)) : '',
+        injectMemoryPalace(profile,rows,input,userName,interactionId,allowCallAndPushState),
+    ]);
+    return {profile,rows,known};
+}
 
 export interface CallPalacePostFlowInput {
     char: CharacterProfile;

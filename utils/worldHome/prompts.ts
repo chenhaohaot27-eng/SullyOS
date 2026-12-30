@@ -403,7 +403,7 @@ ${world.worldview || '（一个安静的小世界）'}
 
 ## 居住安排（注意：同住 ≠ 一直在一起。白天/夜晚大家完全可以各在各处忙自己的事）
 ${describeHousing(world, members)}
-你的住处：${myHouse ? `${myHouse.name}${myHouse.residentIds.length > 1 ? `（和 ${myHouse.residentIds.filter(id => id !== char.id).map(id => members.find(m => m.id === id)?.name).filter(Boolean).join('、')} 同住）` : ''}` : '你自己的住处（独居）'}
+你的住处：${myHouse ? `${myHouse.name}${myHouse.residentIds.length > 1 ? `（和 ${myHouse.residentIds.filter(id => id !== char.id).map(id => members.find(m => m.id === id)?.name).filter(Boolean).join('、')} 同住）` : ''}` : '未知，不能根据装修或成员关系推断住处'}
 
 ## 同世界的人
 ${others.length > 0 ? others.map(m => `- ${m.name}`).join('\n') : '（暂时只有你）'}
@@ -609,7 +609,7 @@ export function parseCharBeat(raw: string, char: CharacterProfile, memberNames: 
     const j = extractJson(raw);
     const fallbackNarrative = (raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```(?:json)?|```/g, '').trim().slice(0, 1400);
     if (!j || typeof j !== 'object') {
-        return { charId: char.id, charName: char.name, location: '住处', narrative: fallbackNarrative || '安静地度过了这半天。', mood: '平静' };
+        return { charId: char.id, charName: char.name, location: '未知', narrative: fallbackNarrative || '安静地度过了这半天。', mood: '平静' };
     }
     const nameSet = new Set(memberNames);
     const dmNameSet = new Set([...memberNames, ...npcNames]); // 私聊对象可以是成员或 NPC
@@ -654,7 +654,7 @@ export function parseCharBeat(raw: string, char: CharacterProfile, memberNames: 
                 time: typeof tl.time === 'string' ? tl.time.trim().slice(0, 12) : '',
                 place: typeof tl.place === 'string' ? tl.place.trim().slice(0, 30) : '',
                 event: tl.event.trim().slice(0, 120),
-                shared: tl.shared !== false, // 默认公开，显式 false 才是瞒
+                shared: tl.shared === true, // 未给出公开许可的行程仅本人可见
             }))
             .slice(0, 8)
         : [];
@@ -677,7 +677,7 @@ export function parseCharBeat(raw: string, char: CharacterProfile, memberNames: 
     return {
         charId: char.id,
         charName: char.name,
-        location: typeof j.location === 'string' && j.location.trim() ? j.location.trim().slice(0, 40) : '住处',
+        location: typeof j.location === 'string' && j.location.trim() ? j.location.trim().slice(0, 40) : '未知',
         narrative: typeof j.narrative === 'string' && j.narrative.trim() ? j.narrative.trim() : (fallbackNarrative || '安静地度过了这半天。'),
         mood: typeof j.mood === 'string' && j.mood.trim() ? j.mood.trim().slice(0, 16) : '平静',
         statusPanel: Object.keys(statusPanel).length > 0 ? statusPanel : undefined,

@@ -25,7 +25,7 @@ import {
 } from '../InstantPushSunsetEvent';
 import { INSTANT_WORKER_VERSION } from '../../utils/instantWorkerVersion';
 import { trackEvent } from '../../utils/analytics';
-import { FAQ_TARGET_SECTION_KEY, CHANGELOG_2026_05_27 } from '../UpdateNotificationEvent';
+import { FAQ_TARGET_SECTION_KEY, CHANGELOG_2026_05_27 } from '../../utils/faqSections';
 import { InstantPushConfig, AppID } from '../../types';
 
 interface InstantPushSettingsModalProps {

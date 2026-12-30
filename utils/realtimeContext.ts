@@ -1,3 +1,13 @@
+export async function optionalContext<T>(load: () => Promise<T>, fallback: T, timeout = 4500): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([load(), new Promise<T>(resolve => {
+            timer = setTimeout(() => resolve(fallback), timeout);
+        })]);
+    } catch { return fallback; }
+    finally { clearTimeout(timer); }
+}
+
 /**
  * 实时上下文管理器 - 让AI角色感知真实世界
  * Real-time Context Manager - Give AI characters awareness of the real world
@@ -429,26 +439,13 @@ export const RealtimeContextManager = {
         const specialDates = includeTime ? RealtimeContextManager.checkSpecialDates(tz) : [];
 
         // 2. 天气（有没有 OWM key 都能取：无 key 走 Open-Meteo）
-        const weather = config.weatherEnabled ? await RealtimeContextManager.fetchWeather(config) : null;
-
-        // 3. 新闻热点（背景认知）
-        //    完整快照存 IndexedDB 给「热点」App；这里每轮随机抽几条打散注入，控 token + 保持新鲜感。
-        const newsPool = config.newsEnabled ? await RealtimeContextManager.fetchNews(config) : [];
+        const [weather, newsPool] = await Promise.all([
+            config.weatherEnabled ? optionalContext(() => RealtimeContextManager.fetchWeather(config), null) : null,
+            config.newsEnabled ? optionalContext(() => RealtimeContextManager.fetchNews(config), []) : [],
+        ]);
         const picks = pickRandomNews(newsPool, REALTIME_NEWS_PICK_COUNT);
 
         const fullContext = renderRealtimeWorldBlock({ timeLine, specialDates, weather, news: picks });
-
-        // ── F12 探针：本轮真正注入 prompt 的热点 + 文本量（评估 token 用）──
-        try {
-            const pickDesc = picks.filter(n => n.desc).length;
-            const poolDesc = newsPool.filter(n => n.desc).length;
-            console.groupCollapsed(`%c[hot_news] 本轮注入 prompt：${picks.length} 条热点（带简介 ${pickDesc}）· 整段 ${fullContext.length} 字（池子共 ${newsPool.length} 条，带简介 ${poolDesc}）`, 'color:#7c3aed;font-weight:bold');
-            if (typeof console.table === 'function') {
-                console.table(picks.map((n, i) => ({ '#': i + 1, 平台: n.source || '', 标题: n.title, 简介: n.desc || '—' })));
-            }
-            console.log(fullContext);
-            console.groupEnd();
-        } catch { /* 探针不影响主流程 */ }
 
         return fullContext;
     },

@@ -7,9 +7,9 @@
 
 import type {
   PixelHomePreset, PixelRoomPreset, PixelAssetPreset,
-  PixelHomeState, PixelRoomLayout, PixelAsset,
+  PixelHomeState, PixelAsset,
 } from './types';
-import { PixelLayoutDB, PixelAssetDB, PixelRoomDB } from './pixelHomeDb';
+import { commitPreset } from './pixelHomeDb';
 import { confirmExportSafety } from '../../utils/exportGuard';
 
 // ─── 导出 ────────────────────────────────────────────
@@ -118,57 +118,8 @@ export async function importPreset(
       return { success: false, roomsImported: 0, assetsImported: 0, error: '无效的预设文件格式' };
     }
 
-    // 导入资产（跳过已存在的）
-    let assetsImported = 0;
-    if (preset.assets && preset.assets.length > 0) {
-      const existingAssets = await PixelAssetDB.getAll();
-      const existingIds = new Set(existingAssets.map(a => a.id));
-
-      for (const presetAsset of preset.assets) {
-        if (!existingIds.has(presetAsset.id)) {
-          const fullAsset: PixelAsset = {
-            ...presetAsset,
-            originalImage: presetAsset.pixelImage, // 没有原图，用像素图代替
-            createdAt: Date.now(),
-            tags: ['imported'],
-          };
-          await PixelAssetDB.save(fullAsset);
-          assetsImported++;
-        }
-      }
-    }
-
-    // 先合并房间目录：新 preset 可创建任意房间；旧 v1 preset 无 metadata 时仍按原七室兼容。
-    const validRooms = preset.rooms.filter(room => (
-      room && typeof room.roomId === 'string' && room.roomId.trim()
-    ));
-    await PixelRoomDB.mergePresetRooms(charId, validRooms, preset.replaceRoomCatalog === true);
-    if (preset.mapLayout) await PixelRoomDB.saveMapLayoutForChar(charId, preset.mapLayout);
-
-    // 导入房间布局
-    let roomsImported = 0;
-    for (const presetRoom of validRooms) {
-      const layout: PixelRoomLayout = {
-        roomId: presetRoom.roomId,
-        charId,
-        furniture: Array.isArray(presetRoom.furniture) ? presetRoom.furniture : [],
-        wallColor: presetRoom.wallColor || '#f1e4d0',
-        floorColor: presetRoom.floorColor || '#b69b78',
-        ambiance: presetRoom.ambiance || '',
-        wallFillMode: presetRoom.wallFillMode,
-        wallOffsetX: presetRoom.wallOffsetX,
-        wallOffsetY: presetRoom.wallOffsetY,
-        floorFillMode: presetRoom.floorFillMode,
-        floorOffsetX: presetRoom.floorOffsetX,
-        floorOffsetY: presetRoom.floorOffsetY,
-        lastUpdatedAt: Date.now(),
-        lastDecoratedBy: 'user',
-      };
-      await PixelLayoutDB.save(layout);
-      roomsImported++;
-    }
-
-    return { success: true, roomsImported, assetsImported };
+    const assetsImported = await commitPreset(preset, charId);
+    return { success: true, roomsImported:preset.rooms.length, assetsImported };
   } catch (err: any) {
     return { success: false, roomsImported: 0, assetsImported: 0, error: err.message || '解析失败' };
   }

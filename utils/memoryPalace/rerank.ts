@@ -23,6 +23,7 @@
 import { safeFetchJson } from '../safeApi';
 
 export interface RerankApiConfig {
+    interactionId?:string;
     baseUrl: string;
     apiKey: string;
     model: string;
@@ -70,8 +71,9 @@ export async function rerankDocuments(
             },
             body: JSON.stringify(body),
         },
-        1,      // 失败只多试 1 次，rerank 卡住就降级
+        0,      // 结果不明时保留主召回，不重发
         30_000, // 30s 硬超时
+        {appName:'记忆宫殿',purpose:'重排',interactionId:config.interactionId},
     );
 
     // 兼容两种返回形态：

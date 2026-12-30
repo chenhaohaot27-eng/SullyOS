@@ -768,7 +768,9 @@ export const DatePrompts = {
          */
         sceneHint?: { sceneSeed: string; contextSummary?: string; participantsText?: string };
     }): { messages: ApiMessage[] } => {
-        const { char, userProfile, allMsgs, emojis } = input;
+        const char = { ...input.char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+        const { userProfile, emojis } = input;
+        const allMsgs = input.allMsgs.filter(m => m.charId === char.id && !m.groupId);
         const charTz = resolveCharTimeZone(char);
         const dateTimeOn = isDateTimeAwarenessOn(char);
         const timeStr = getRealTimeStr(charTz);
@@ -865,7 +867,9 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
         /** 见面邀请上下文（可选）：整场 session 持续注入，让应约情境贯穿对话。 */
         meetingContext?: string;
     }): Promise<{ messages: ApiMessage[] }> => {
-        const { char, userProfile, allMsgs, emojis, userText, variant } = input;
+        const char = { ...input.char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+        const { userProfile, emojis, userText, variant } = input;
+        const allMsgs = input.allMsgs.filter(m => m.charId === char.id && !m.groupId);
 
         const eligible = allMsgs.filter(m => !isReplyDiagnostic(m));
         const windowRows = input.replyBudget === 'compact' ? eligible.slice(-25) : eligible;
@@ -878,7 +882,11 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
         ), input.replyBudget);
 
         // 向量召回挂到 char.memoryPalaceInjection，buildCoreContext 会读取
-        await injectMemoryPalace(char, windowRows, undefined, userProfile?.name);
+        try {
+            await injectMemoryPalace(char, windowRows, userText, userProfile?.name);
+        } catch {
+            char.memoryPalaceInjection = char.roomPlatesInjection = '';
+        }
 
         // 世界书动态激活（陪伴增强）：扫描窗口 = 与 Date context 对齐的压缩历史 + 本轮玩家输入。
         // constant 与 position 0/1/2/3/5/6 由 buildCoreContext 既有语义注入（作者注释顶部/底部
@@ -897,6 +905,8 @@ ${extraBlock ? extra`\n${extraBlock}` : ''}${isObserveOn(char) ? observe`\n${bui
 
         const systemPrompt = ContextBuilder.buildCoreContext(char, userProfile, true, undefined, undefined, { skipTimeAwareness: !isDateTimeAwarenessOn(char), worldbookMessages: worldbookScan, replyBudget: input.replyBudget })
             + buildVNModeBlock(char, userProfile?.name || '')
+            + await import('./livingWorld/knowledge').then(m=>m.knownContext(char.id, windowRows, undefined,
+                input.replyBudget === 'compact' ? 420 : 1500, char.contextUserStartMessageId)).catch(()=>'')
             + (input.meetingContext ? `\n\n### 本场见面情境（来自玩家接受的聊天邀请）\n${input.meetingContext}\n（这是玩家应约而来的见面，自然衔接该情境；不要重新邀请，也不要描述玩家赴约前的犹豫。）` : '');
 
         // 每轮轮换的聚焦线索：把注意力推向不同的具体方向，相邻回复天然有差异

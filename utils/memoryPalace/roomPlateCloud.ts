@@ -475,8 +475,7 @@ const applyPlateConsolidateResultImpl = async (
   // 里面装着那个角色蒸馏出来的全部认知，而删除确认框跟用户说的是「记忆将被清空」。
   try {
     const { DB } = await import('../db');
-    const chars = await DB.getAllCharacters();
-    if (!chars.some((c) => c.id === charId)) {
+    if (!await DB.getCharacter(charId)) {
       console.warn(`${HEADER} 这份结果的角色已经被删掉了，丢弃（job ${result.jobId}）`);
       settle(false);
       releaseGate();

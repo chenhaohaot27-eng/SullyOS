@@ -80,7 +80,7 @@ export async function submitCuratedMemoryCandidate(
         lastAccessedAt: now,
         accessCount: 0,
         eventBoxId: null, // 独立记忆，不进事件盒
-        origin: 'system',
+        origin: 'system', confirmed:true,
     };
     await MemoryNodeDB.save(node);
     return { committed: true, memoryId: node.id };

@@ -14,7 +14,10 @@ const postProcessSource = readFileSync(
 
 describe('useChatAI unified completion wiring', () => {
   it('routes every main-chat completion through completeChat', () => {
-    expect(hookSource.match(/completeChat\(/g) ?? []).toHaveLength(7);
+    expect(hookSource.match(/completeCharacterChat\(/g) ?? []).toHaveLength(7);
+    const client=readFileSync(fileURLToPath(new URL('./chatCompletionClient.ts', import.meta.url)), 'utf8');
+    expect(client.slice(client.indexOf('export async function completeCharacterChat'))).toContain('await completeChat(apiConfig,');
+    expect(hookSource).not.toMatch(/\bfetch\s*\(/);
     expect(hookSource).not.toMatch(/safeFetchJson\s*\(/);
     expect(hookSource).not.toContain('/chat/completions');
   });
@@ -24,7 +27,7 @@ describe('useChatAI unified completion wiring', () => {
   });
 
   it('keeps private-chat second-pass post-processing on the same unified client', () => {
-    expect(postProcessSource.match(/completeChat\(/g) ?? []).toHaveLength(15);
+    expect(postProcessSource.match(/completeCharacterChat\(/g) ?? []).toHaveLength(15);
     expect(postProcessSource).not.toMatch(/safeFetchJson\s*\(/);
     expect(postProcessSource).not.toContain('/chat/completions');
   });
@@ -32,7 +35,7 @@ describe('useChatAI unified completion wiring', () => {
   it('passes apiFormat without inferring it from the model name', () => {
     expect(hookSource).toMatch(/const mainCompletionConfig = \{[\s\S]*?apiFormat: effectiveApi\.apiFormat/);
     expect(hookSource).toContain("const openAiCompatible = effectiveApi.apiFormat !== 'gemini-native'");
-    expect(hookSource).not.toMatch(/gemini.*model|model.*gemini/i);
+    expect(hookSource.replace(/^\s*\/\/.*$/gm,'')).not.toMatch(/gemini.*model|model.*gemini/i);
   });
 
   it('preserves provider state in all three native tool loops', () => {

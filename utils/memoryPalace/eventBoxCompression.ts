@@ -24,10 +24,11 @@ import {
     EVENT_BOX_SUMMARY_TARGET_MAX_CHARS,
     EVENT_BOX_SUMMARY_HARD_MAX_CHARS,
 } from './types';
-import { EventBoxDB, MemoryNodeDB } from './db';
+import { asEvidence, verifiedNodes, joinedSources } from './evidence';
+import { EventBoxDB, MemoryNodeDB, saveCompression } from './db';
 import type { LightLLMConfig } from './pipeline';
-import { vectorizeAndStore } from './vectorStore';
-import { bulkSetArchived } from './supabaseVector';
+import { getEmbeddings } from './embedding';
+import { bulkSetArchived, upsertVector } from './supabaseVector';
 import { safeFetchJson, extractJson } from '../safeApi';
 import { enforceSummaryLengthBudget } from './summaryLengthBudget';
 
@@ -195,10 +196,12 @@ async function callCompressionLLM(
                     stream: false,
                 }),
             },
-            2, 120_000, { appName: '记忆宫殿', purpose: '事件压缩' }
+            2, 120_000, { appName: '记忆宫殿', purpose: '事件压缩',interactionId:llmConfig.interactionId }
         );
 
-        const reply = data.choices?.[0]?.message?.content || '';
+        const choice = data.choices?.[0];
+        if (!choice || choice.message?.refusal || (choice.finish_reason && choice.finish_reason!=='stop')) return null;
+        const reply = choice.message?.content || '';
         let parsed: any = extractJson(reply);
         const parseFailed = !parsed || typeof parsed !== 'object';
         const contentMissing = !parseFailed && (!parsed.content || typeof parsed.content !== 'string');
@@ -278,7 +281,7 @@ async function recompressSummary(
                     stream: false,
                 }),
             },
-            2, 90_000, { appName: '记忆宫殿', purpose: '事件压缩-二次压缩' }
+            2, 90_000, { appName: '记忆宫殿', purpose: '事件压缩-二次压缩',interactionId:llmConfig.interactionId }
         );
         const reply = (data.choices?.[0]?.message?.content || '').trim();
         // 模型偶尔仍会裹 ``` 代码块，剥掉常见包裹
@@ -298,118 +301,63 @@ async function compressEventBox(
     embeddingConfig: EmbeddingConfig,
     charName: string,
     userName: string | undefined,
+    manual: boolean,
 ): Promise<boolean> {
-    // 1. 加载活节点（按时间升序）
-    const liveNodes: MemoryNode[] = [];
-    for (const id of box.liveMemoryIds) {
-        const n = await MemoryNodeDB.getById(id);
-        if (n && !n.archived) liveNodes.push(n);
+    const sourceIds = [...new Set([...box.archivedMemoryIds,...box.liveMemoryIds])];
+    const sources = (await Promise.all(sourceIds.map(id=>MemoryNodeDB.getById(id))))
+        .filter((n): n is MemoryNode=>!!n && n.charId===box.charId && !n.reviewOriginal);
+    if (sources.length!==sourceIds.length || !box.liveMemoryIds.length ||
+        sources.some(n=>!!n.archived !== box.archivedMemoryIds.includes(n.id))) return false;
+    const old = box.summaryNodeId ? await MemoryNodeDB.getById(box.summaryNodeId) : undefined;
+    if (box.summaryNodeId && (!old || old.charId!==box.charId || !old.isBoxSummary)) return false;
+    if ((await verifiedNodes(sources,box.charId)).length!==sources.length) return false;
+    const liveNodes=sources.filter(n=>!n.archived).sort((a,b)=>a.createdAt-b.createdAt);
+    const input = JSON.stringify([box.compressionCount,old?.content,
+        sources.map(n=>[n.id,n.content,n.deletionRevision,n.evidence])]);
+    const version=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(input)))).join('.');
+    const checked=old ? [...sources,old] : sources;
+    const pending=box.pendingCompression;
+    if (pending?.version!==version || (!pending.summary && manual)) {
+        const claimed={...box,pendingCompression:{version}};
+        await saveCompression(box,claimed,checked);
+        const result=await callCompressionLLM(box,old ? asEvidence(old).content : null,liveNodes.map(asEvidence),llmConfig,charName,userName);
+        // A missing response can already have incurred a charge. Only explicit
+        // manual maintenance may repeat that generation.
+        if (!result) return false;
+        const summary=createSummaryNode(box,result,Date.now());
+        if (old) summary.id=old.id;
+        summary.sourceMemoryIds=sourceIds;
+        summary.evidence=sources.flatMap(n=>n.evidence || []);
+        summary.sourceMessageIds=[...new Set(summary.evidence.map(r=>r.id))];
+        summary.confirmed=false;
+        box={...claimed,pendingCompression:{version,summary,name:result.name}};
+        await saveCompression(claimed,box,checked);
     }
-    if (liveNodes.length === 0) return false;
-    liveNodes.sort((a, b) => a.createdAt - b.createdAt);
-
-    // 2. 加载旧 summary 内容（如有）
-    let oldSummaryContent: string | null = null;
-    if (box.summaryNodeId) {
-        const old = await MemoryNodeDB.getById(box.summaryNodeId);
-        if (old) oldSummaryContent = old.content;
+    const draft=box.pendingCompression?.summary;
+    if (!draft || draft.charId!==box.charId || draft.eventBoxId!==box.id ||
+        JSON.stringify(draft.sourceMemoryIds)!==JSON.stringify(sourceIds)) return false;
+    const [vector]=await getEmbeddings([draft.content],embeddingConfig);
+    if (!vector?.length || vector.length!==embeddingConfig.dimensions || !vector.every(Number.isFinite)) return false;
+    const summaryNode={...draft,embedded:true,confirmed:false,content:joinedSources(sources)};
+    const now=Date.now();
+    const next:EventBox={...box,summaryNodeId:draft.id,archivedMemoryIds:sourceIds,liveMemoryIds:[],
+        compressionCount:box.compressionCount+1,lastCompressedAt:now,updatedAt:now,
+        name:box.pendingCompression?.name || box.name,tags:draft.tags,
+        sealed:box.sealed || sourceIds.length>=EVENT_BOX_SEAL_THRESHOLD};
+    delete next.pendingCompression;
+    await saveCompression(box,next,checked,{summary:summaryNode,vector:{memoryId:draft.id,
+        charId:box.charId,model:embeddingConfig.model,dimensions:embeddingConfig.dimensions,vector}});
+    const remoteCfg=getRemoteVectorConfig();
+    if (remoteCfg?.enabled && remoteCfg.initialized) {
+        try {
+            await upsertVector(remoteCfg,draft.id,box.charId,vector,summaryNode,embeddingConfig.dimensions,embeddingConfig.model);
+            await bulkSetArchived(remoteCfg,box.liveMemoryIds,true);
+        } catch { console.warn('本地事件盒已归档，远端尚未同步'); }
     }
-
-    console.log(`🗜️ [Compression] 开始压缩 ${box.id} "${box.name}"（${liveNodes.length} 条活节点，第 ${box.compressionCount + 1} 次压缩）`);
-
-    // 3. LLM 整合
-    const result = await callCompressionLLM(box, oldSummaryContent, liveNodes, llmConfig, charName, userName);
-    if (!result) {
-        console.error(`🗜️ [Compression] ${box.id} "${box.name}" LLM 失败，跳过本次压缩 — 活节点 ${liveNodes.length} 条仍未归档，summary 未生成/未向量化`);
-        return false;
-    }
-
-    // 4. 创建或更新 summary 节点
-    const now = Date.now();
-    let summaryNode: MemoryNode;
-    if (box.summaryNodeId) {
-        const existing = await MemoryNodeDB.getById(box.summaryNodeId);
-        if (existing) {
-            existing.content = result.content;
-            existing.room = result.room;
-            existing.importance = result.importance;
-            existing.mood = result.mood;
-            existing.tags = result.tags;
-            existing.lastAccessedAt = now;
-            existing.embedded = false;  // 重新向量化
-            existing.eventBoxId = box.id;
-            existing.isBoxSummary = true;
-            existing.archived = false;
-            existing.origin = 'system';
-            summaryNode = existing;
-        } else {
-            // summaryNodeId 指向的节点丢失，新建
-            summaryNode = createSummaryNode(box, result, now);
-            box.summaryNodeId = summaryNode.id;
-        }
-    } else {
-        summaryNode = createSummaryNode(box, result, now);
-        box.summaryNodeId = summaryNode.id;
-    }
-    summaryNode.sourceMemoryIds = [...new Set([...box.archivedMemoryIds, ...box.liveMemoryIds])];
-    const summarySources = await Promise.all(summaryNode.sourceMemoryIds.map(id => MemoryNodeDB.getById(id)));
-    summaryNode.sourceMessageIds = [...new Set(summarySources.flatMap(n => n?.sourceMessageIds || []))];
-    await MemoryNodeDB.save(summaryNode);
-
-    // 5. 向量化 summary（跳过去重，因为内容必然和 live 节点重叠）
-    const remoteCfg = getRemoteVectorConfig();
+    // Reuse verified excerpts. Never start another generation just to publish a draft.
     try {
-        await vectorizeAndStore([summaryNode], embeddingConfig, remoteCfg, { skipDedup: true });
-    } catch (e: any) {
-        console.warn(`🗜️ [Compression] summary 向量化失败（继续后续步骤）: ${e?.message}`);
-    }
-
-    // 6. 标记活节点 archived（本地）
-    const liveIds = box.liveMemoryIds.slice();
-    for (const id of liveIds) {
-        const n = await MemoryNodeDB.getById(id);
-        if (n && !n.archived) {
-            n.archived = true;
-            await MemoryNodeDB.save(n);  // syncNodeMetadataToRemote 会同步 archived=true
-        }
-    }
-    // 远程批量加速（与上面 per-node sync 重复但幂等）
-    if (remoteCfg) {
-        await bulkSetArchived(remoteCfg, liveIds, true).catch(() => {});
-    }
-
-    // 7. 更新 box 状态
-    for (const id of liveIds) {
-        if (!box.archivedMemoryIds.includes(id)) box.archivedMemoryIds.push(id);
-    }
-    box.liveMemoryIds = [];
-    box.compressionCount += 1;
-    box.lastCompressedAt = now;
-    box.updatedAt = now;
-    box.name = result.name;
-    box.tags = result.tags;
-
-    // 8. 封盒检查：事件总数（archived + live）达到阈值 → sealed，新的相关记忆另开新盒
-    const totalEvents = box.archivedMemoryIds.length + box.liveMemoryIds.length;
-    if (totalEvents >= EVENT_BOX_SEAL_THRESHOLD && !box.sealed) {
-        box.sealed = true;
-        console.log(`🔒 [Compression] ${box.id} 事件数 ${totalEvents} 达阈值 ${EVENT_BOX_SEAL_THRESHOLD}，封盒`);
-    }
-
-    await EventBoxDB.save(box);
-
-    console.log(`✅ [Compression] ${box.id} → summary ${result.content.length}字 "${result.content.slice(0, 30)}…"，已归档 ${liveIds.length} 条${box.sealed ? '，已封盒' : ''}`);
-
-    // 9. 门牌增量合并：盒子的结论落到有门牌的房间时，顺手沉淀进该房间的门牌。
-    //    封盒的沉淀物就是语义事实——这是"情景→语义"固化的即时触发点。
-    try {
-        const { isPlateRoom, updatePlateFromBoxSummary } = await import('./roomPlates');
-        if (isPlateRoom(summaryNode.room)) {
-            await updatePlateFromBoxSummary(
-                box.charId, summaryNode.room, summaryNode.content,
-                llmConfig, charName, userName,
-            );
-        }
+        const { updatePlateFromBoxSummary } = await import('./roomPlates');
+        await updatePlateFromBoxSummary(box.charId,summaryNode.room,liveNodes);
     } catch (e: any) {
         console.warn(`🚪 [Compression] 门牌增量合并失败（不影响压缩结果）: ${e?.message || e}`);
     }
@@ -443,12 +391,14 @@ function createSummaryNode(box: EventBox, result: CompressionLLMResult, now: num
  * 检查一组 box 是否达到压缩阈值，达到的逐个压缩。
  * 调用方：pipeline 处理新消息后 / migration 跑完后。
  */
+const compressing = new Set<string>();
 async function maybeCompressEventBoxesImpl(
     boxIds: Iterable<string>,
     llmConfig: LightLLMConfig,
     embeddingConfig: EmbeddingConfig,
     charName: string,
     userName?: string,
+    manual=false,
 ): Promise<{ compressed: number; skipped: number }> {
     let compressed = 0;
     let skipped = 0;
@@ -461,7 +411,12 @@ async function maybeCompressEventBoxesImpl(
             continue;
         }
         try {
-            const ok = await compressEventBox(box, llmConfig, embeddingConfig, charName, userName);
+            if (compressing.has(id)) {skipped++;continue;}
+            compressing.add(id);
+            const run=()=>compressEventBox(box,llmConfig,embeddingConfig,charName,userName,manual);
+            const ok=await (typeof navigator!=='undefined' && navigator.locks
+                ? navigator.locks.request('mp:box:'+id,{ifAvailable:true},lock=>lock ? run() : false)
+                : run()).finally(()=>compressing.delete(id));
             if (ok) compressed++;
             else skipped++;
         } catch (e: any) {
@@ -488,7 +443,7 @@ export async function compressAllEligibleBoxes(
 ): Promise<{ compressed: number; skipped: number }> {
     const allBoxes = await EventBoxDB.getByCharId(charId);
     const eligible = allBoxes.filter(b => b.liveMemoryIds.length >= EVENT_BOX_COMPRESSION_THRESHOLD);
-    return maybeCompressEventBoxes(eligible.map(b => b.id), llmConfig, embeddingConfig, charName, userName);
+    return maybeCompressEventBoxes(eligible.map(b => b.id), llmConfig, embeddingConfig, charName, userName, true);
 }
 
 export const maybeCompressEventBoxes = (...args: Parameters<typeof maybeCompressEventBoxesImpl>): ReturnType<typeof maybeCompressEventBoxesImpl> => withMemoryMutation(() => maybeCompressEventBoxesImpl(...args));

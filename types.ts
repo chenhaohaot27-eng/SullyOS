@@ -2141,6 +2141,8 @@ export interface DateObserveConfig {
 }
 
 export interface DateState {
+    meetingContext?: { sceneSeed: string; contextSummary?: string; participantsText?: string };
+    meetingVersion?: string;
     sourceMessageId?: number;
     dialogueQueue: DialogueItem[];
     dialogueBatch: DialogueItem[];
@@ -2235,6 +2237,14 @@ export interface StoryTheaterEntry {
      * 筛选端按当前 participants 推断（全部同组才归入该组）。
      */
     characterGroupId?: string;
+    groupFrozen?: boolean;
+    storyBooks?: MountedWorldbook[];
+    /** 旧稿仅存编号且版本不明，保留原编号供编辑器核对，不加入共享提示。 */
+    pendingWorldbookIds?: string[];
+    /** Derived only. Recheck every referenced message before recall. */
+    noteSources?: { owner:string; ids:number[] }[];
+    vectorReview?: boolean;
+    branchOf?: { id: string; through?: number };
     createdAt: number;
     updatedAt: number;
 }
@@ -2689,6 +2699,8 @@ export interface CompanionTouchSettings {
 export type MemoryPalaceWaterlinePreset = 'online' | 'balanced' | 'offline' | 'custom';
 
 export interface MemoryPalaceWaterlineConfig {
+  /** 未设置时沿用旧版 85% 整轮事务。 */
+  strategy?: 'continuous' | 'legacy';
   preset: MemoryPalaceWaterlinePreset;
   /** 自定义模式保留在热区内的消息数量。 */
   hotZoneSize?: number;
@@ -3865,6 +3877,7 @@ export interface HandbookEntry {
 }
 
 export interface Task {
+    promiseRef?: {worldId:string;revision:string};
     id: string;
     title: string;
     supervisorId: string;
@@ -4112,6 +4125,7 @@ export interface EmojiCategory {
  * id 由 sourceMessageId 决定（`mfav-<sourceMessageId>`），同一消息重复收藏天然幂等。
  */
 export interface MessageFavorite {
+    selectionRange?: { start: number; end: number; version: string };
     /** `mfav-${sourceMessageId}` —— sourceMessageId 决定，重复收藏不产生两条 */
     id: string;
     sourceMessageId: number;

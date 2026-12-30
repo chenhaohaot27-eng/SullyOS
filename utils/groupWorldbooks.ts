@@ -64,9 +64,10 @@ export const getEffectiveMountedWorldbooks = (char: CharacterProfile): MountedWo
     const groupBooks = resolveGroupWorldbooks(char, characterGroups, worldbooks);
     if (groupBooks.length === 0) return personal;
     const seen = new Set(personal.map(book => book.id).filter(Boolean));
+    const names = new Set(personal.map(book=>book.title?.trim().normalize('NFKC').toLowerCase()).filter(Boolean));
     const merged = [...personal];
     for (const book of groupBooks) {
-        if (!book.id || seen.has(book.id)) continue;
+        if (!book.id || seen.has(book.id) || names.has(book.title?.trim().normalize('NFKC').toLowerCase())) continue;
         seen.add(book.id);
         merged.push(book);
     }

@@ -1,3 +1,4 @@
+import * as palace from './memoryPalace/pipeline';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { buildChatRequestPayload } from './chatRequestPayload';
@@ -153,4 +154,86 @@ describe('timelyByWorker —— 时效段交给 worker，前端这份不重复�
         });
         expect(joinMessages(withMode.fullMessages)).not.toContain('【今日特殊】');
     });
+});
+
+it('M2：逆序返回的私聊、召回为空和关闭时，最终请求互不污染', async () => {
+    const input = baseInput();
+    Object.assign(input.char, { memoryPalaceEnabled:true, memoryPalaceInjection:'PRIOR_PRIVATE' });
+    let finish!: () => void;
+    let ready!: () => void;
+    const started = new Promise<void>(r => { ready = r; });
+    const blocked = new Promise<void>(r => { finish = r; });
+    const spy = vi.spyOn(palace, 'injectMemoryPalace');
+    spy.mockImplementationOnce(async c => { ready(); await blocked; c.memoryPalaceInjection = 'FIRST_PRIVATE'; })
+       .mockImplementationOnce(async c => { c.memoryPalaceInjection = 'SECOND_PRIVATE'; })
+       .mockResolvedValueOnce(undefined);
+    const first = buildChatRequestPayload(input);
+    await started;
+    const second = joinMessages((await buildChatRequestPayload(input)).fullMessages);
+    finish();
+    const earlier = joinMessages((await first).fullMessages);
+    expect(earlier).toContain('FIRST_PRIVATE');
+    expect(earlier).not.toContain('SECOND_PRIVATE');
+    expect(second).toContain('SECOND_PRIVATE');
+    expect(joinMessages((await buildChatRequestPayload(input)).fullMessages)).not.toContain('_PRIVATE');
+    input.char.memoryPalaceEnabled = false;
+    expect(joinMessages((await buildChatRequestPayload(input)).fullMessages)).not.toContain('_PRIVATE');
+    expect(input.char.memoryPalaceInjection).toBe('PRIOR_PRIVATE');
+});
+
+it('资讯超时不阻断请求', async () => {
+    const { optionalContext } = await import('./realtimeContext');
+    expect(await optionalContext(() => new Promise<never>(() => {}), [], 10)).toEqual([]);
+});
+
+it.each(['chat','date','peek'])('M2 %s 出站历史排除换人前的消息和残留的私密标记', async surface => {
+    const { DatePrompts } = await import('./datePrompts');
+    const input = baseInput();
+    const char = { ...input.char, id: 'B', memoryPalaceEnabled: true, roomPlatesInjection: 'STALE_PRIVATE',
+        memoryPalaceInjection: 'STALE_PRIVATE' };
+    const rows = [{ ...input.historyMsgs[0], content: 'OTHER_PRIVATE' },
+        { ...input.historyMsgs[0], id: 2, charId: 'B', content: 'CURRENT_PUBLIC' }];
+    const spy = vi.spyOn(palace, 'injectMemoryPalace').mockImplementation(async (c, recent) => {
+        if (recent?.some(m => m.charId !== c.id)) c.memoryPalaceInjection = 'FOREIGN_PRIVATE';
+    });
+    const opts = { char, userProfile, allMsgs: rows, emojis: [] };
+    const messages = surface === 'chat'
+        ? (await buildChatRequestPayload({ ...input, char, historyMsgs: rows, recentMsgsHint: rows })).fullMessages
+        : surface === 'peek' ? DatePrompts.buildPeekPayload(opts).messages
+        : (await DatePrompts.buildSessionPayload({ ...opts, userText: 'CURRENT_PUBLIC', variant:'send' })).messages;
+    expect(joinMessages(messages)).toContain('CURRENT_PUBLIC');
+    expect(joinMessages(messages)).not.toContain('_PRIVATE');
+    if (surface !== 'peek') expect(spy.mock.calls[0][1]?.map(m=>m.charId)).toEqual(['B']);
+});
+
+it.each(['chat','date'])('M2 %s 召回中途失败时只发本轮材料', async surface => {
+    const { DatePrompts } = await import('./datePrompts');
+    const input = baseInput();
+    input.char.memoryPalaceEnabled = true;
+    vi.spyOn(palace,'injectMemoryPalace').mockImplementation(async c => {
+        c.memoryPalaceInjection = 'PARTIAL_PRIVATE';
+        c.roomPlatesInjection = 'OLD_PRIVATE';
+        throw new Error('recall failed');
+    });
+    const rows = surface === 'chat' ? (await buildChatRequestPayload(input)).fullMessages
+        : (await DatePrompts.buildSessionPayload({ ...input, allMsgs: input.historyMsgs, userText: '在吗', variant:'reroll' })).messages;
+    expect(joinMessages(rows)).toContain('在吗');
+    expect(joinMessages(rows)).not.toContain('_PRIVATE');
+});
+
+it('M2 只有本角色私聊中的分享才会构建附加上下文', async () => {
+    const music = await import('./musicContext');
+    const build = vi.spyOn(music, 'buildSharedSongContextBlock').mockResolvedValue('SHARED_CARD_PRIVATE');
+    const input = baseInput();
+    const card = { ...input.historyMsgs[0], id:2, type:'music_card', metadata:{
+        intent:'share', source:'netease', song:{ songId:101, name:'合成卡片' },
+    }} as any;
+    for (const other of [{ ...card, charId:'foreign' }, { ...card, groupId:'group' }]) {
+        const out = await buildChatRequestPayload({ ...input, historyMsgs:[...input.historyMsgs, other] });
+        expect(joinMessages(out.fullMessages)).not.toContain('SHARED_CARD_PRIVATE');
+    }
+    expect(build).not.toHaveBeenCalled();
+    const own = await buildChatRequestPayload({ ...input, historyMsgs:[...input.historyMsgs, card] });
+    expect(joinMessages(own.fullMessages)).toContain('SHARED_CARD_PRIVATE');
+    expect(build).toHaveBeenCalledTimes(1);
 });

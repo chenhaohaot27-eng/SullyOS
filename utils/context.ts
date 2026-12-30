@@ -70,6 +70,7 @@ export const ContextBuilder = {
             const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
             if (char.memories && char.memories.length > 0) {
                 const currentMonthLogs = char.memories.filter(m => {
+                    if (m.mood==='palace') return false; // sourced separately by the verified retrieval path
                     let normDate = m.date.replace(/[\/年月]/g, '-').replace('日', '');
                     const parts = normDate.split('-');
                     if (parts.length >= 2) {
@@ -114,6 +115,8 @@ export const ContextBuilder = {
             skipUserProfile?: boolean;
             skipWorldview?: boolean;
             skipWorldbookIds?: Set<string>;
+            /** 剧场只从当前剧情明确勾选的世界书构建公共段。 */
+            skipWorldbooks?: boolean;
             headerOverride?: string;
         },
         timeOptions?: {
@@ -140,7 +143,8 @@ export const ContextBuilder = {
         const sections: number[] = [];
         const skipBookIds = groupOptions?.skipWorldbookIds;
         // 分组共享世界书在 canonical 合并点统一并入（个人挂载 + CharacterGroup.worldbookIds，按 id 去重）
-        const effectiveBooks = getEffectiveMountedWorldbooks(char).filter(wb => !skipBookIds || !skipBookIds.has(wb.id));
+        const effectiveBooks = groupOptions?.skipWorldbooks ? [] :
+            getEffectiveMountedWorldbooks(char).filter(wb => !skipBookIds || !skipBookIds.has(wb.id));
         const worldbookSections = splitWorldbookSections(resolveWorldbookEntries(
             effectiveBooks,
             timeOptions?.worldbookMessages || [],
@@ -244,7 +248,7 @@ export const ContextBuilder = {
 
         // 5a. 长期核心记忆 (Refined Memories)
         if (char.refinedMemories && Object.keys(char.refinedMemories).length > 0) {
-            memoryContent += `**长期核心记忆 (Key Memories)**:\n`;
+            memoryContent += `**长期核心记忆 (Key Memories)**（旧摘要供定位线索，不独立证明共同前史，以最新原文为准）:\n`;
             trace?.add('system', '精炼记忆标题', memoryContent);
             Object.entries(char.refinedMemories).sort().forEach(([date, summary]) => { 
                 const prefix = `- [${date}]: `;
@@ -265,6 +269,7 @@ export const ContextBuilder = {
                 // Robust Date Matching: Normalize memory date separators to '-' and compare prefix
                 // This ensures compatibility with 'YYYY/MM/DD', 'YYYY年MM月DD日', and 'YYYY-MM-DD'
                 const logs = char.memories.filter(m => {
+                    if (m.mood==='palace') return false;
                     // 1. Replace separators / or 年 or 月 with -
                     // 2. Remove '日'
                     // 3. Ensure single digit months/days are padded (e.g. 2024-1-1 -> 2024-01-01) for strict matching, 

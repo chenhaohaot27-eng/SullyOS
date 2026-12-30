@@ -1,3 +1,4 @@
+import { exportActiveTaskCoverage } from '../utils/activeMsgStore';
 import { completeCharacterChat } from '../utils/chatCompletionClient';
 
 import React, { createContext, useContext, useEffect, useState, useRef, useCallback } from 'react';
@@ -20,7 +21,7 @@ import { VRScheduler, type VRSessionOutcome } from '../utils/vrWorld/scheduler';
 import { runVRSession } from '../utils/vrWorld/runSession';
 import { logVRApiCall } from '../utils/vrWorld/vrApi';
 import { VR_DEFAULT_INTERVAL_MIN } from '../utils/vrWorld/constants';
-import { WorldScheduler, toTickEntries } from '../utils/worldHome/scheduler';
+import { WorldScheduler, toTickEntries, type WorldTick } from '../utils/worldHome/scheduler';
 import { runWorldEpisode, rerollWorldCharBeat } from '../utils/worldHome/engine';
 import { migrateWorldDaySegs } from '../utils/worldHome/prompts';
 import { ChatParser } from '../utils/chatParser';
@@ -1067,6 +1068,16 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, [isDataLoaded, realtimeConfig, cloudBackupConfig, memoryPalaceConfig, remoteVectorConfig, apiConfig, apiPresets, characters]);
 
   useEffect(() => {
+      const refreshProgress = async (event: Event) => {
+          const id = (event as CustomEvent).detail.charId;
+          const fresh = await DB.getCharacter(id);
+          if (fresh) setCharacters(prev => prev.map(c => c.id === id ? { ...c, savedDateState: fresh.savedDateState } : c));
+      };
+      window.addEventListener('meeting-progress-saved', refreshProgress);
+      return () => window.removeEventListener('meeting-progress-saved', refreshProgress);
+  }, []);
+
+  useEffect(() => {
       const refreshDeletedMemory = async (charId: string) => {
           const fresh = await DB.getCharacter(charId);
           if (!fresh) return;
@@ -1247,7 +1258,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                               type: 'network',
                               source: imageLogMeta ? 'Image API' : 'API Request',
                               message: imageLogMeta && response.status === 429 ? '当前模型线路繁忙' : `HTTP ${response.status} Error`,
-                              detail: `Response: HTTP ${response.status}\n${responseDetail}${reqSummary}`
+                              detail: `HTTP ${response.status}`
                           }, ...prev.slice(0, 49)]); // Keep last 50
                       };
                       void logFailure().catch(() => {
@@ -1301,29 +1312,19 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   const method = (typeof Request !== 'undefined' && resource instanceof Request)
                       ? resource.method
                       : ((config as RequestInit | undefined)?.method || 'GET');
-                  const baseDetail = buildFetchFailureDetail({
-                      url: urlStr,
-                      method,
-                      durationMs: Date.now() - fetchStartedAt,
-                      error: err,
-                  }, { startedAt: fetchStartedAtPerf });
                   const imageLogMeta = getImageGenerationLogMeta(sendArgs[1] as RequestInit | undefined);
-                  const safeDetail = imageLogMeta
-                      ? `${sanitizeImageGenerationLogText(baseDetail, sendArgs[1] as RequestInit | undefined, (sendArgs[1] as any)?.body)}${formatImageGenerationRequestLog(imageLogMeta)}`
-                      : baseDetail;
+                  const safeDetail = `${method} · ${Date.now() - fetchStartedAt} ms`;
                   setSystemLogs(prev => [{
                       id: logId,
                       timestamp: Date.now(),
                       type: 'network',
                       source: imageLogMeta ? 'Image API' : 'Network',
-                      message: imageLogMeta
-                          ? sanitizeImageGenerationLogText(err.message || 'Fetch Failed', sendArgs[1] as RequestInit | undefined, (sendArgs[1] as any)?.body)
-                          : err.message || 'Fetch Failed',
+                      message: '连接未完成，请先核对请求状态',
                       detail: safeDetail,
                   }, ...prev.slice(0, 49)]);
 
                   // 复检走 originalFetch，否则它自己失败会再写一条日志滚雪球。
-                  if (shouldProbeReachability(classifyFetchFailure({ url: urlStr, error: err }))) {
+                  if (!/chat\/completions|generateContent/i.test(urlStr) && shouldProbeReachability(classifyFetchFailure({ url: urlStr, error: err }))) {
                       void (async () => {
                           const verdict = await probeOriginReachability(urlStr, originalFetch);
                           const line = describeReachabilityProbe(verdict, parseTargetUrl(urlStr).host,
@@ -2649,7 +2650,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
       // 「家园」演绎 —— 引擎跑在全局：用户不在家园界面（可能正在和别人私聊）时，
       // 观测/离线 tick 触发的一轮链式演绎照样完成并注入 world_card。
-      const runWorld = async (worldId: string, trigger: 'observe' | 'tick') => {
+      const runWorld = async (worldId: string, trigger: 'observe' | 'tick', tick?: WorldTick) => {
           if (!userProfileRef.current) return;
           try {
               const world = await DB.getWorld(worldId);
@@ -2663,12 +2664,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   realtimeConfig: realtimeConfigRef.current,
                   memoryPalaceConfig: memoryPalaceConfigRef.current,
                   trigger,
+                  tick,
               });
           } catch (e) {
               console.error('[WorldHome] runWorld error', e);
           }
       };
-      WorldScheduler.onTrigger((worldId, trigger) => { void runWorld(worldId, trigger); });
+      WorldScheduler.onTrigger(runWorld);
 
       // 单个角色重 roll（家园 WorldView 派发 world-reroll-request 事件，带 worldId/charId/direction）
       const onRerollRequest = async (e: Event) => {
@@ -2710,7 +2712,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // Cleanup: detach proactive listeners when OSContext unmounts (unlikely but safe)
           ProactiveChat.onTrigger(() => {});
           VRScheduler.onTrigger(() => {});
-          WorldScheduler.onTrigger(() => {});
+          WorldScheduler.onTrigger(null);
           window.removeEventListener('world-reroll-request', onRerollRequest as EventListener);
       };
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3726,6 +3728,8 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           const sink = staging = await openBackupZip();
           const { zip } = sink;
           let assetCount = 0;
+          const wantedVoice = new Set<string>();
+          const packagedVoice = new Set<string>();
           // Only deduplicate within the current page. A global Map would pin every data URL.
           const assetDedupMap = new Map<string, string>();
 
@@ -3858,7 +3862,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               storesToProcess = allStores.filter(s => s !== 'assets'); // Exclude raw assets store
           } else if (mode === 'media_only') {
               // media_only now includes themes/assets for complete media backup
-              storesToProcess = ['gift_records', 'gallery', 'emojis', 'emoji_categories', 'journal_stickers', 'user_profile', 'characters', 'messages', 'themes', 'assets', 'bank_data',
+              storesToProcess = ['message_favorites', 'gift_records', 'gallery', 'emojis', 'emoji_categories', 'journal_stickers', 'user_profile', 'characters', 'messages', 'themes', 'assets', 'bank_data',
                   'pixel_home_assets', 'pixel_home_layouts', 'daily_schedule', 'cc_custom_parts'];
           }
 
@@ -4030,6 +4034,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 纯配置无媒体，跟着 text_only / full 走。
           if (mode === 'text_only' || mode === 'full') {
               backupData.amsg2GlobalConfig = await exportAmsg2GlobalConfig();
+              (backupData as any).activeTaskCoverage = await exportActiveTaskCoverage();
           }
 
           // 桌面皮肤偏好（电子宠物/手游风的界面配色 + 看板 banner）——异步（看板图令牌需解析为
@@ -4209,7 +4214,12 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   if (mode === 'text_only') {
                       await DB.streamRawStoreData(storeName, item => {
                           if (storeName === 'characters') normalizeCharacterRoomAssetsInPlace(item);
-                          writer.appendSync([noImageStores.has(storeName) ? item : stripTextOnlyMedia(item)]);
+                          const row = noImageStores.has(storeName) ? item : stripTextOnlyMedia(item);
+                          if (storeName === 'message_favorites' && item.favoriteType !== 'text') {
+                              row.metadataSnapshot = { ...row.metadataSnapshot, mediaPending: true };
+                              if (item.favoriteType === 'image') delete row.mediaRef;
+                          }
+                          writer.appendSync([row]);
                       });
                   } else {
                       // Close each short read transaction before accessing blob_assets. Await ZIP writes
@@ -4217,6 +4227,14 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                       let seen = 0;
                       await DB.getStoreDataChunked(storeName, async batch => {
                           for (let item of batch) {
+                              if (storeName === 'message_favorites' && item.favoriteType === 'voice' &&
+                                  !item.metadataSnapshot?.lazySynth && !item.metadataSnapshot?.originalUnavailable) {
+                                  if (!item.mediaRef) throw new Error('收藏缺少原声引用：' + item.id);
+                                  wantedVoice.add(item.mediaRef);
+                              }
+                              if (storeName === 'assets' && item?.data?.blob instanceof Blob) packagedVoice.add(item.id);
+                              if (storeName === 'assets' && item?.id?.startsWith('local_reply_v1_')) continue;
+                              if (mode === 'media_only' && storeName === 'assets' && item?.id?.startsWith('mp_hwm_v1_')) continue;
                               if (storeName === 'assets' && typeof item?.id === 'string' && isRedundantManagedAssetId(item.id)) continue;
                               if (mode === 'media_only' && storeName === 'messages' && item.type !== 'image' && item.type !== 'emoji'
                                   && !item.metadata?.cameraSnapshotRef && !item.metadata?.cameraSnapshotExpired) continue;
@@ -4294,6 +4312,9 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 收尾写 manifest.json 当导入契约。导入端按 manifest 把各片拼回与这里完全相同的 data
           // 对象，喂给原封不动的 importFullData——还原语义（clear-and-add / merge / 单例 /
           // media_only 补丁……）不在这里重写。详见 utils/backupFormat.ts。
+          for (const ref of wantedVoice) {
+              if (!packagedVoice.has(ref)) throw new Error('缺少收藏原声，完整备份未生成：' + ref);
+          }
           await writeV2Backup(zip, backupData, {
               mode, createdAt: Date.now(), assetCount, vectors: vectorPayload, prewrittenStores, onYield: sink.drain,
           });
@@ -4365,6 +4386,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           });
       };
 
+      let mediaOnly = false;
       let zip: Awaited<ReturnType<typeof openBackupReader>> | null = null;
       const estimateBase64Bytes = (base64: string) => {
           const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
@@ -4402,6 +4424,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                       if (typeof manifest.assetCount === 'number' && totalAssetFiles !== manifest.assetCount) {
                           throw new Error('备份素材数量与清单不一致，未写入数据');
                       }
+                      mediaOnly = manifest.mode === 'media_only';
                       data = await assembleV2Backup(
                           loadedZip,
                           manifest,
@@ -4428,6 +4451,13 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           // 必须发生在 restoreAssetsInPlace / DB.importFullData 之前：不受支持的第三方
           // 备份一旦命中特征就整包拒绝，不能出现“导入了一半才报错”的状态。
           assertSupportedSullyBackup(data);
+          mediaOnly ||= !data.characters && !!data.mediaAssets;
+          if (typeof fileOrJson !== 'string' && navigator.storage?.estimate) {
+              const { quota, usage } = await navigator.storage.estimate();
+              if (quota && usage != null && quota - usage < fileOrJson.size) {
+                  throw new Error('可用空间不足，未写入存档。请保留备份并腾出空间。');
+              }
+          }
           if (zip) {
               await zip.verifyAssets(done => showImportProgress('parsing', '正在核对素材…',
                   30 + Math.floor(5 * done / Math.max(1, totalAssetFiles)), { current: '核对素材', assetDone: done, assetTotal: totalAssetFiles }));
@@ -4443,6 +4473,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               }
           }
 
+          const pendingMedia = data.messageFavorites?.filter(f => f.metadataSnapshot?.mediaPending).length ?? 0;
           const hadAssetStoreBackup = data.assets !== undefined;
           const hadCustomIconsBackup = data.customIcons !== undefined;
           const hadAppearancePresetsBackup = data.appearancePresets !== undefined;
@@ -4526,7 +4557,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                           assetTotal: totalAssetFiles || entries.length,
                       });
                   } catch {
-                      console.warn(`Failed to restore asset: assets/${filename}`);
+                      throw new Error('无法读取备份图片 ' + filename);
                   }
                   await new Promise<void>(resolve => setTimeout(resolve, 0));
               }
@@ -4534,7 +4565,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
           showImportProgress('database', '正在写入数据库...', 50, { current: '准备写入数据库', currentFile: '' });
           await DB.importFullData(data, {
-              beforeWrite: restoreAssetsInPlace,
+              beforeWrite: restoreAssetsInPlace, mediaOnly, protectExisting: true,
               onProgress: progress => {
                   const sectionRatio = progress.sectionTotal > 0
                       ? progress.sectionDone / progress.sectionTotal
@@ -4607,7 +4638,7 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           if (data.remoteVectorConfig) localStorage.setItem('os_remote_vector_config', JSON.stringify(data.remoteVectorConfig));
 
           // Restore Instant Push
-          if (data.instantPushConfig) localStorage.setItem('instant_push_config_v1', JSON.stringify(data.instantPushConfig));
+          if (!mediaOnly && data.instantPushConfig) localStorage.setItem('instant_push_config_v1', JSON.stringify(data.instantPushConfig));
           if (data.pushVapid) localStorage.setItem('push_vapid_v1', JSON.stringify(data.pushVapid));
 
 
@@ -4731,7 +4762,6 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           }
 
           // 导入后的角色清单（下面主动消息 2.0 对账要用规范化之后的那份）
-          let importedChars = chars;
           if (chars.length > 0) {
               let importedAutoContextCount = 0;
               let importedContextMigrated = false;
@@ -4746,7 +4776,6 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   await Promise.all(normalizedChars.map(c => DB.saveCharacter(c)));
               }
               setCharacters(normalizedChars);
-              importedChars = normalizedChars;
               if (importedAutoContextCount > 0) {
                   setTimeout(() => addToast(
                       `导入的旧设置已升级：${importedAutoContextCount} 个全自动记忆角色已使用自适应上下文。`,
@@ -4761,38 +4790,11 @@ export const OSProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           if (novelList.length > 0) setNovels(novelList);
           if (songList.length > 0) setSongs(songList);
 
-          // ─── 主动消息 2.0：导入后跟云端对一次账 ───
-          // 导入换掉了整套角色，worker 那边却还停在导入前：旧档角色的远端任务变成无主任务
-          // 到点照样推送，新档角色的 fire_pack 和工具凭据则停格在导入前那一刻。
-          // 整段 best-effort：这是恢复流程的收尾，云端够不着不该让已经写好的本地数据回滚。
-          try {
-              const amsgWorkerUrl = (await ActiveMsgStore.getGlobalConfig()).workerUrl?.trim();
-              if (amsgWorkerUrl) {
-                  const knownCharIds = new Set(importedChars.map(c => c.id));
-                  const remoteTasks = await ActiveMsgClient.listAllTasks();
-                  for (const task of remoteTasks) {
-                      if (typeof task?.uuid !== 'string') continue;
-                      const owner = typeof task?.charId === 'string' ? task.charId : '';
-                      if (owner && knownCharIds.has(owner)) continue;
-                      // 「导入即放弃旧数据」：这条任务的主人在新档里已经不存在了（连主人是谁
-                      // 都没投影出来的同理），它正属于该一起放弃的部分，取消就是对的。
-                      await ActiveMsgClient.cancelTask(task.uuid).catch(() => {});
-                  }
-                  // 留下来的角色逐个刷云端快照，同时把导入进来的实时感知凭据传上去。
-                  // 走同一个入口：云端提示词是按凭据裁过的，两者必须同进同退。
-                  // 有 AI 任务的角色才会真的上传（门在 markAmsgStateDirty 里）。
-                  syncAmsgToolConfigAndPrompts(
-                      data.realtimeConfig || realtimeConfig,
-                      { characters: importedChars, userProfile: user || userProfile, groups: groupsList },
-                  );
-              }
-          } catch (e) {
-              console.warn('[amsg2] 导入后云端对账失败（本地数据已恢复，不受影响）', e);
-          }
-
+          // Restoring a file is a local operation. Never cancel remote jobs, upload
+          // credentials or refresh a worker snapshot as a consequence of reading it.
           setSysOperation({ status: 'idle', message: '', progress: 100 });
           clearImportInProgress();
-          addToast('恢复成功，系统即将重启...', 'success');
+          addToast(pendingMedia ? `文字已恢复，${pendingMedia} 条收藏还需补充媒体` : '本地恢复完成，系统即将重启...', pendingMedia ? 'info' : 'success');
           setTimeout(() => window.location.reload(), 1500);
 
       } catch (e: any) {

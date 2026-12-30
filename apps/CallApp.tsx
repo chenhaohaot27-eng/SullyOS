@@ -14,9 +14,6 @@ import { VOICE_LANGUAGE_OPTIONS } from '../utils/voiceLanguage';
 import { startStt, isSttSupported, type SttSession } from '../utils/speechToText';
 import { ContextBuilder } from '../utils/context';
 import { resolveCharTimeZone } from '../utils/timezone';
-import {
-  injectMemoryPalace,
-} from '../utils/memoryPalace/pipeline';
 import { processNewMessagesWithAutoArchive } from '../utils/memoryPalace/autoArchive';
 import { incrementDigestRound, runCognitiveDigestion } from '../utils/memoryPalace';
 import { RealtimeContextManager } from '../utils/realtimeContext';
@@ -37,7 +34,7 @@ import { getLive2DAIActions, prewarmLive2DModelSource, saveLive2DModelFromFiles,
 import { preloadLive2DRuntime } from '../utils/live2dCore';
 import { buildThinkingChainPrompt } from '../utils/thinkingChainPrompt';
 import { parseCallAssistantMessage, stripCallTextFormatting, type ParsedCallReply } from '../utils/callReplyFormat';
-import { runCallMemoryPalacePostFlow } from '../utils/memoryPalace/callPostFlow';
+import { prepareCallContext, runCallMemoryPalacePostFlow } from '../utils/memoryPalace/callPostFlow';
 import {
   buildAvatarPerformancePrompt,
   DEFAULT_AVATAR_PERFORMANCE,
@@ -1525,10 +1522,7 @@ const CallApp: React.FC = () => {
   };
   const loadCallRecords = async (charId?: string) => {
     if (!charId) return setCallRecords([]);
-    // includeProcessed=true：通话消息与聊天消息同存一个 store，记忆宫殿处理后会推进
-    // 高水位标记 mp_lastMsgId_<charId>，默认的 getMessagesByCharId 会过滤掉水位线之前的
-    // 消息——这会导致继续聊天后通话记录被"清空"。这里必须读取全部消息。
-    const all = await DB.getMessagesByCharId(charId, true);
+    const all=await DB.callRows(charId);
     const callMsgs = all
       .filter(m => m.metadata?.source === 'call' && m.metadata?.callSessionId)
       .sort((a, b) => a.timestamp - b.timestamp);
@@ -1582,7 +1576,7 @@ const CallApp: React.FC = () => {
     setCallRecords(records);
   };
   const pruneCallSnapshots = async (charId: string, sessionId: string) => {
-    const all = await DB.getMessagesByCharId(charId, true);
+    const all=await DB.callRows(charId,sessionId);
     const expired = findExpiredCallSnapshots(all, sessionId);
     if (!expired.length) return;
     for (const snapshot of expired) {
@@ -1750,23 +1744,15 @@ const CallApp: React.FC = () => {
   // 上下文"，按时间顺序注入；来源标签、角色时区时间戳、图片(image_url)/表情/
   // 引用回复的处理全部与其它入口一致，不再手搓一套只属于通话的格式。
   const buildHistoryMessages = async (
+    allMsgs: Awaited<ReturnType<typeof DB.getRecentMessagesByCharId>>,
     input: string,
     skipDbId?: number,
     touchContext = '',
   ): Promise<any[]> => {
     if (!selectedChar?.id) return [{ role: 'user', content: input }];
     const limit = selectedChar.contextLimit || 500;
-    const [allMsgs, emojis] = await Promise.all([
-      DB.getMessagesByCharId(selectedChar.id, true),
-      DB.getEmojis().catch(() => []),
-    ]);
-    // 记忆宫殿水位过滤与约会侧 buildDateHistory 相同；hideBeforeMessageId
-    // 由 buildMessageHistory 内部处理。
-    const hwm = (() => {
-      try { return parseInt(localStorage.getItem(`mp_lastMsgId_${selectedChar.id}`) || '0', 10) || 0; } catch { return 0; }
-    })();
-    const palaceFiltered = hwm > 0 ? allMsgs.filter(m => m.id > hwm) : allMsgs;
-    const filtered = palaceFiltered.filter(m => !(skipDbId && m.id === skipDbId));
+    const emojis = await DB.getEmojis().catch(() => []);
+    const filtered = allMsgs.filter(m => !(skipDbId && m.id === skipDbId));
     const { apiMessages } = ChatPrompts.buildMessageHistory(
       filtered, limit, selectedChar, userProfile || ({} as any), emojis,
     );
@@ -1835,7 +1821,7 @@ const CallApp: React.FC = () => {
       .join('');
   };
 
-  const ensureVideoPerformancePersona = async (character: CharacterProfile): Promise<string | null> => {
+  const ensureVideoPerformancePersona = async (character: CharacterProfile,interactionId?:string): Promise<string | null> => {
     const persisted = character.videoCallPerformancePersona?.trim();
     if (persisted) {
       const clamped = Array.from(persisted).slice(0, AVATAR_PERFORMANCE_PERSONA_MAX_CHARS).join('');
@@ -1856,7 +1842,7 @@ const CallApp: React.FC = () => {
         const directorApi = resolvePerformanceDirectorApi(character);
         const baseUrl = directorApi.baseUrl?.replace(/\/+$/, '');
         if (!baseUrl) return null;
-        const coreContext = ContextBuilder.buildCoreContext(character, userProfile, true);
+        const coreContext = ContextBuilder.buildCoreContext({...character,memoryPalaceInjection:'',roomPlatesInjection:''}, userProfile, true);
         const prompt = buildAvatarPerformancePersonaPrompt({
           characterName: character.name,
           coreContext,
@@ -1875,7 +1861,7 @@ const CallApp: React.FC = () => {
           {
             maxRetries: 1,
             timeoutMs: 30_000,
-            meta: { appName: '电话', charId: character.id, charName: character.name, purpose: '生成视频表演人格' },
+            meta: { appName: '电话', charId: character.id, charName: character.name, purpose: '生成视频表演人格', interactionId },
           },
         );
         const persona = parseAvatarPerformancePersona(extractContent(data));
@@ -1906,7 +1892,7 @@ const CallApp: React.FC = () => {
   }, [viewMode, callMode, selectedChar?.id, selectedChar?.videoCallPerformanceQuality]);
 
   const requestHighQualityPerformance = async (
-    replyText: string,
+    interactionId:string, replyText: string,
     allowedModelActions: Array<{
       id: string;
       name: string;
@@ -1918,7 +1904,7 @@ const CallApp: React.FC = () => {
     const directorApi = resolvePerformanceDirectorApi(selectedChar);
     const baseUrl = directorApi.baseUrl?.replace(/\/+$/, '');
     if (!baseUrl) return null;
-    const personality = await ensureVideoPerformancePersona(selectedChar)
+    const personality = await ensureVideoPerformancePersona(selectedChar,interactionId)
       || buildLocalPerformancePersona(selectedChar);
     const normalizedReply = sanitizeAssistantOutput(replyText);
     const voiceCopy = extractVoiceTag(normalizedReply);
@@ -1954,7 +1940,7 @@ ${sentencePlan}`;
       {
         maxRetries: 1,
         timeoutMs: 30_000,
-        meta: { appName: '电话', charId: selectedChar.id, charName: selectedChar.name, purpose: '视频动作排练' },
+        meta: { appName: '电话', charId: selectedChar.id, charName: selectedChar.name, purpose: '视频动作排练',interactionId },
       },
     );
     const cues = parseAvatarPerformanceRehearsal(
@@ -1979,15 +1965,13 @@ ${sentencePlan}`;
     const baseUrl = apiConfig.baseUrl?.replace(/\/+$/, '');
     if (!baseUrl) throw new Error('请先在设置里配置聊天 API URL');
     const userName = userProfile?.name?.trim() || '用户';
-    if (selectedChar) {
-      const callMsgs = await DB.getMessagesByCharId(selectedChar.id);
-      await injectMemoryPalace(selectedChar, callMsgs);
-    }
+    const interactionId=crypto.randomUUID();
+    const callContext=selectedChar ? await prepareCallContext(selectedChar,input,userName,interactionId) : null;
     const baseCallPrompt = selectedChar
       ? buildCallPrompt(
           userName,
           selectedChar.name,
-          ContextBuilder.buildCoreContext(selectedChar, userProfile, true),
+          ContextBuilder.buildCoreContext(callContext!.profile, userProfile, true) + callContext!.known,
           voiceLang || undefined,
           callMode,
           resolveCharTimeZone(selectedChar),
@@ -2035,7 +2019,7 @@ ${sentencePlan}`;
           userName,
         )
       : '';
-    const messages = await buildHistoryMessages(input, skipDbId, touchContext);
+    const messages = await buildHistoryMessages(callContext?.rows ?? [],input, skipDbId, touchContext);
     const requestMessages = userCameraSnapshot
       ? attachSnapshotToLatestUserMessage(messages, userCameraSnapshot)
       : messages;
@@ -2064,7 +2048,7 @@ ${sentencePlan}`;
         max_tokens: 8000,
         stream: false,
       },
-      { maxRetries, meta: { appName: '电话', charId: selectedChar?.id, charName: selectedChar?.name, purpose } },
+      { maxRetries, meta: { appName: '电话', charId: selectedChar?.id, charName: selectedChar?.name, purpose,interactionId } },
     );
     let chatData: any;
     try {
@@ -2091,7 +2075,7 @@ ${sentencePlan}`;
     prefetchCallAudio(preparedForAudio.text, preparedForAudio.speechEmotion);
     if (highQualityPerformance) {
       try {
-        const cues = await requestHighQualityPerformance(parsed.text, allowedModelActions);
+        const cues = await requestHighQualityPerformance(interactionId,parsed.text, allowedModelActions);
         if (cues?.length) {
           return { ...parsed, performance: cues[0].direction, performanceCues: cues };
         }
@@ -2697,14 +2681,7 @@ ${sentencePlan}`;
     const record = deleteConfirmRecord;
     if (!record) return;
     setDeleteConfirmRecord(null);
-    // includeProcessed=true：同 loadCallRecords，否则水位线之前的通话消息删不掉
-    const all = await DB.getMessagesByCharId(record.characterId, true);
-    // 删除通话消息 + 聊天页的通话总结卡片
-    const sessionMessages = all.filter(m => {
-      if (m.metadata?.source === 'call' && m.metadata?.callSessionId === record.sessionId) return true;
-      if (m.metadata?.source === 'call-end-popup' && m.metadata?.callSessionId === record.sessionId) return true;
-      return false;
-    });
+    const sessionMessages=await DB.callRows(record.characterId,record.sessionId);
     const ids = sessionMessages.map(message => message.id);
     const snapshotRefs = Array.from(new Set(sessionMessages
       .map(message => message.metadata?.cameraSnapshotRef)

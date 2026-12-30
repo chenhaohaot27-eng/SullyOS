@@ -39,6 +39,40 @@ async function seed(name:string, record:object) {
 }
 
 describe('Lemuria ZIP', () => {
+    it('真实导出入口：整条与片段原声，完整和文字后补媒体均保留字节', async () => {
+        await DB.deleteDB();
+        const ids = ['voice_saved_A', 'voice_frag_B'];
+        for (const id of ids) {
+            await seed('assets', { id, data: { blob: new Blob([id], { type: 'audio/wav' }) } });
+            await seed('message_favorites', { id: 'mfav-' + id, sourceMessageId: 5, charId: 'A', favoriteType: 'voice',
+                mediaRef: id, contentSnapshot: '回声', favoritedAt: 200, originalTimestamp: 100, messageRole: 'assistant' });
+        }
+        const snapshots = [];
+        for (const mode of ['full','text_only','media_only']) {
+            const blob = await exporter().run(mode);
+            const reader = await openBackupReader(blob);
+            try {
+                const manifest = JSON.parse(await reader.file('manifest.json')!.async('string'));
+                const data = await assembleV2Backup(reader, manifest);
+                snapshots.push(data);
+                expect(data.messageFavorites).toHaveLength(2);
+                if (mode === 'text_only') expect(data.messageFavorites[0].metadataSnapshot.mediaPending).toBe(true);
+                else expect(manifest.binaryCount).toBe(2);
+            } finally { await reader.close(); releaseBackup(blob); }
+        }
+        for (const run of [[snapshots[0]],snapshots.slice(1)]) {
+            await DB.deleteDB();
+            for (const data of run) await DB.importFullData(data as any, { mediaOnly: data === snapshots[2] });
+            const rows = await DB.getMessageFavorites('A');
+            expect(rows).toHaveLength(2);
+            for (const row of rows) {
+                expect(row.metadataSnapshot?.mediaPending).toBeFalsy();
+                expect(await (await DB.getAssetRaw(row.mediaRef!)).blob.text()).toBe(row.mediaRef);
+                expect([row.originalTimestamp, row.favoritedAt, row.messageRole]).toEqual([100,200,'assistant']);
+            }
+        }
+        await DB.deleteDB();
+    });
     it('exports real store keys, transferable gallery assets, per-actor history and split media', async () => {
         const ref = await putImageBlob(new Blob(['fixture'],{type:'image/png'}));
         await seed('gallery',{id:'g',url:ref});

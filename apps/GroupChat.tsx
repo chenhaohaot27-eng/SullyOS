@@ -1306,7 +1306,7 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp, viewer) : ''}`;
         const user = userProfileRef.current;
         // 记忆宫殿检索源用当前群线程（滤掉媒体消息，base64 不能进 embedding query）：
         // 角色应召回与"群里正聊的话题"相关的记忆，而不是私聊近况（旧行为，召回跑偏）
-        const liveGroupMsgs = currentMsgs.filter(m => m.id > (grp?.archivedThroughMessageId || 0));
+        const liveGroupMsgs = currentMsgs.filter(m => m.id > (grp?.archivedThroughMessageId || 0) && canReadGroup(m,member.id));
         const palaceQueryMsgs = liveGroupMsgs.slice(-30).filter(m => !m.type || m.type === 'text');
         const query = palaceQueryMsgs.slice(-3).map(m => m.content).join(' ');
         // 一轮的检索结果只给本轮使用，避免复用旧查询留下的内容或污染角色对象。
@@ -1321,7 +1321,8 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp, viewer) : ''}`;
             skipWorldview: sharedScene.worldviewIsShared,
             skipWorldbookIds: sharedScene.sharedWorldbookIds,
             headerOverride: `[Group Member Profile: ${member.name}]`,
-        }, { worldbookMessages: liveGroupMsgs });
+        }, { worldbookMessages: liveGroupMsgs }) + await import('../utils/livingWorld/knowledge')
+            .then(m=>m.knownContext(member.id, [...recall.timeline,...palaceQueryMsgs].sort((a,b)=>a.id-b.id),undefined,900,member.contextUserStartMessageId));
         const memberTimeline = buildMemberTimeline({
             privateMsgs: recall.timeline,
             groupMsgs: liveGroupMsgs,
@@ -1388,6 +1389,10 @@ ${sharedScene.text}${grp ? buildGroupTopicContext(grp, viewer) : ''}`;
                 return false;
             }
             batchPlan.messages = fitTopicBatch(batchPlan.messages, charactersRef.current, userProfile.name);
+            if (!groupForArchive.members.some(id=>batchPlan.messages.every(m=>canReadGroup(m,id)))) {
+                if (force) addToast('缺少可核对的投递名单，已保留该段原文，不推进群摘要。', 'info');
+                return false;
+            }
             setGroupPalaceStatus(`正在把 ${batchPlan.messages.length} 条旧群聊整理成公共话题盒…`);
             setSummaryProgress(`正在整理 ${batchPlan.messages.length} 条旧群聊…`);
             const prompt = buildGroupTopicPrompt(groupForArchive, batchPlan.messages, charactersRef.current, userProfile.name);

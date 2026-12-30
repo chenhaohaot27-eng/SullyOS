@@ -5,7 +5,8 @@
  */
 
 import { openDB } from '../db';
-import { DATE_DELETION_STORE, guardedPut } from '../dateDeletionLedger';
+import { matchesSource } from './evidence';
+import { DATE_DELETION_STORE, guardedPut, sanitizeDeletedRow } from '../dateDeletionLedger';
 import type {
     MemoryNode, MemoryVector, MemoryLink, MemoryBatch,
     TopicBox, Anticipation, MemoryRoom, BoxStatus, AnticipationStatus,
@@ -118,6 +119,65 @@ function syncNodeMetadataToRemote(node: MemoryNode): void {
     }).catch(() => {});
 }
 
+export type ExtractionCheckpoint = {
+    from: number;
+    through: number;
+    resumeThrough?: number;
+    sources?: readonly import('../../types').Message[];
+};
+
+// Commit exactly one contiguous extraction, its vectors and its durable cursor.
+// A second tab that started from the same cursor must not publish a second batch.
+export async function commitExtraction(nodes: MemoryNode[], vectors: MemoryVector[], from: number, through: number,
+    charId: string = nodes[0]?.charId, guard?: Pick<ExtractionCheckpoint,'sources'|'resumeThrough'> & {group?:string}) {
+    if (!charId || nodes.length !== vectors.length || through <= from) throw new Error('无效的记忆批次');
+    const db = await openDB();
+    const id = 'mp_hwm_v1_' + charId;
+    await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([STORE_MEMORY_NODES, STORE_MEMORY_VECTORS, DATE_DELETION_STORE, 'assets', 'messages'], 'readwrite');
+        const assets = tx.objectStore('assets');
+        const mark = assets.get(id);
+        const ledger = tx.objectStore(DATE_DELETION_STORE).getAll();
+        ledger.onsuccess = () => {
+            const prior = mark.result?.data;
+            if (Number(prior?.msgId ?? prior ?? 0) > from) { tx.abort(); return; }
+            // The same transaction owns the source revision checks and the cursor.
+            for (const source of guard?.sources ?? []) {
+                const req = tx.objectStore('messages').get(source.id);
+                req.onsuccess = () => {
+                    const row = req.result;
+                    if (!row || (guard?.group ? row.groupId!==guard.group || row.charId!==source.charId
+                        : row.charId !== charId || row.groupId) || row.content !== source.content ||
+                        row.type !== source.type || row.role !== source.role || row.timestamp !== source.timestamp ||
+                        JSON.stringify(row.metadata) !== JSON.stringify(source.metadata)) tx.abort();
+                };
+            }
+            for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i], v = vectors[i];
+                if ((guard?.group ? n.groupId!==guard.group : n.charId!==charId) || v.memoryId !== n.id || v.charId !== n.charId ||
+                    !v.vector?.every(Number.isFinite) ||
+                    !v.vector?.length || v.vector.length !== v.dimensions || sanitizeDeletedRow(STORE_MEMORY_NODES, n, ledger.result) !== n ||
+                    sanitizeDeletedRow(STORE_MEMORY_VECTORS, v, ledger.result) !== v) {
+                    tx.abort();
+                    return;
+                }
+                tx.objectStore(STORE_MEMORY_NODES).add(n);
+                tx.objectStore(STORE_MEMORY_VECTORS).add({ ...v, vector: vecForStorage(v.vector) });
+            }
+            assets.put({ id, data: { version: 1, charId, msgId: through, updatedAt: Date.now(),
+                ...(guard?.resumeThrough && guard.resumeThrough > through ? { resumeThrough: guard.resumeThrough } : {}) } });
+        };
+        tx.onabort = () => reject(tx.error || new Error('记忆批次已失效，未提交'));
+        tx.oncomplete = () => resolve();
+    });
+    // Publish the fast UI mirror only after the durable transaction succeeds.
+    try {
+        const key = 'mp_lastMsgId_' + charId;
+        localStorage.setItem(key, String(Math.max(Number(localStorage.getItem(key)) || 0, through)));
+    } catch { /* The next reliable read repairs an unavailable local mirror. */ }
+    for (const n of nodes) bm25Index.onNodeSaved(n);
+}
+
 export const MemoryNodeDB = {
     save: async (node: MemoryNode) => {
         await put<MemoryNode>(STORE_MEMORY_NODES, node);
@@ -134,6 +194,26 @@ export const MemoryNodeDB = {
     },
 
     getById: (id: string) => getByKey<MemoryNode>(STORE_MEMORY_NODES, id),
+
+    /** 提取期间可能发生编辑、重新置顶或删除，避免覆盖后来写入的记录。 */
+    unpinIfUnchanged: async (snapshot: MemoryNode) => {
+        const db = await openDB();
+        const updated = await new Promise<MemoryNode | undefined>((resolve, reject) => {
+            const tx = db.transaction([STORE_MEMORY_NODES, DATE_DELETION_STORE], 'readwrite');
+            const req = tx.objectStore(STORE_MEMORY_NODES).get(snapshot.id);
+            let changed: MemoryNode | undefined;
+            req.onsuccess = () => {
+                const current: MemoryNode | undefined = req.result;
+                if (!current || current.charId !== snapshot.charId || current.content !== snapshot.content ||
+                    !current.pinnedUntil || current.pinnedUntil !== snapshot.pinnedUntil) return;
+                changed = { ...current, pinnedUntil: null };
+                guardedPut(tx, STORE_MEMORY_NODES, changed);
+            };
+            tx.oncomplete = () => resolve(changed);
+            tx.onabort = () => reject(tx.error || new Error('摘除便利贴失败'));
+        });
+        if (updated) syncNodeMetadataToRemote(updated);
+    },
 
     delete: async (id: string) => {
         await deleteByKey(STORE_MEMORY_NODES, id);
@@ -600,6 +680,60 @@ export const TopicBoxDB = {
 };
 
 // ─── EventBox CRUD ────────────────────────────────────
+
+// Draft, then publish. No network work is allowed inside the transaction.
+// Readers see either all live originals or a complete searchable summary.
+export async function saveCompression(expected:EventBox, next:EventBox, sources:MemoryNode[],
+    publication?: { summary: MemoryNode; vector: MemoryVector }) {
+    const db = await openDB();
+    const archived: MemoryNode[] = [];
+    await new Promise<void>((resolve,reject)=>{
+        const tx = db.transaction([STORE_EVENT_BOXES,STORE_MEMORY_NODES,STORE_MEMORY_VECTORS,
+            DATE_DELETION_STORE,'messages'],'readwrite');
+        const boxes = tx.objectStore(STORE_EVENT_BOXES);
+        const nodes = tx.objectStore(STORE_MEMORY_NODES);
+        const ledger = tx.objectStore(DATE_DELETION_STORE).getAll();
+        const original = boxes.get(expected.id);
+        tx.oncomplete=()=>resolve();
+        tx.onabort=()=>reject(tx.error || new Error('事件盒或来源发生变化，未归档'));
+        original.onsuccess=()=>{
+            const safe = (store:string,row:any)=>sanitizeDeletedRow(store,row,ledger.result)===row;
+            if (JSON.stringify(original.result)!==JSON.stringify(expected) || !safe(STORE_EVENT_BOXES,next)) {
+                tx.abort(); return;
+            }
+            for (const source of sources) {
+                const read = nodes.get(source.id);
+                read.onsuccess=()=>{
+                    const current:MemoryNode=read.result;
+                    if (!current || current.charId!==expected.charId || current.content!==source.content ||
+                        current.archived!==source.archived || current.reviewOriginal ||
+                        JSON.stringify(current.evidence)!==JSON.stringify(source.evidence) ||
+                        current.deletionRevision!==source.deletionRevision) { tx.abort(); return; }
+                    if (publication && !source.archived && !source.isBoxSummary) {
+                        const row={...current,archived:true};
+                        nodes.put(row);
+                        archived.push(row);
+                    }
+                };
+            }
+            boxes.put(next);
+            if (!publication) return;
+            const {summary,vector}=publication;
+            if (!vector.vector.length || vector.dimensions!==vector.vector.length || !vector.vector.every(Number.isFinite)
+                || !safe(STORE_MEMORY_NODES,summary) || !safe(STORE_MEMORY_VECTORS,vector)) { tx.abort(); return; }
+            for (const ref of summary.evidence || []) {
+                const msg=tx.objectStore('messages').get(ref.id);
+                msg.onsuccess=()=>{
+                    const m=msg.result;
+                    if (!matchesSource(m,ref,expected.charId)) tx.abort();
+                };
+            }
+            nodes.put(summary);
+            tx.objectStore(STORE_MEMORY_VECTORS).put({...vector,vector:vecForStorage(vector.vector)});
+        };
+    });
+    if (publication) for (const row of [...archived,publication.summary]) bm25Index.onNodeSaved(row);
+}
 
 export const EventBoxDB = {
     save: (box: EventBox) => put<EventBox>(STORE_EVENT_BOXES, box),

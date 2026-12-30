@@ -345,6 +345,8 @@ export type AmsgFirePackChatContent =
   | Array<{ type: string; [key: string]: unknown }>;
 
 export interface AmsgFirePackChat {
+  contextWindow?: number;
+  outputReserve?: number;
   /** 本地生成会 POST 给 /chat/completions 的 fullMessages，原样带上来。 */
   messages: { role: string; content: AmsgFirePackChatContent }[];
   /** 这份对话消息打包的时刻（epoch ms）。 */
@@ -352,6 +354,7 @@ export interface AmsgFirePackChat {
 }
 
 export interface AmsgFirePack {
+  contextWindow?: number;
   v: typeof FIRE_PACK_VERSION;
   /** 完整 prompt 模板，时间性内容与本次任务指令留 AMSG_SLOT_* 槽位。 */
   template: string;

@@ -378,7 +378,7 @@ ${material.recentEpisodes.length > 0 ? `
                     stream: false,
                 }),
             },
-            2, 120_000, { appName: '记忆宫殿', purpose: '记忆消化' }
+            2, 120_000, { appName: '记忆宫殿', purpose: '记忆消化',interactionId:llmConfig.interactionId }
         );
 
         const reply = data.choices?.[0]?.message?.content || '';
@@ -1046,7 +1046,7 @@ ${memoryContext}
                     stream: false,
                 }),
             },
-            2, 120_000, { appName: '记忆宫殿', charName, purpose: '人格审视' }
+            2, 120_000, { appName: '记忆宫殿', charName, purpose: '人格审视',interactionId:llmConfig.interactionId }
         );
 
         const reply = data.choices?.[0]?.message?.content || '';

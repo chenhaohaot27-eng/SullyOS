@@ -66,7 +66,7 @@ const openDB = (): Promise<IDBDatabase> => {
       // SW or another tab holds an older version; can't upgrade. Reject so callers don't hang.
       if (dbPromise === promise) dbPromise = null;
       settled = true;
-      reject(new Error('IndexedDB open blocked — close other tabs / unregister SW and retry'));
+      reject(new Error('IndexedDB open blocked — 请关闭其他页面后重试'));
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -185,6 +185,22 @@ const generateUuidV4 = () => {
     return value.toString(16);
   });
 };
+
+// Counts only: payloads, credentials and pending side effects stay on their device.
+export async function exportActiveTaskCoverage() {
+  const db = await openDB();
+  const names = [STORE_INBOX, STORE_OUTBOUND_SESSIONS, STORE_PENDING_TOOL_CALLS, STORE_REASONING_BUFFER];
+  return new Promise<{ version: number; deviceOnly: Record<string, number> }>((resolve, reject) => {
+    const tx = db.transaction(names);
+    const deviceOnly: Record<string, number> = {};
+    for (const name of names) {
+      const count = tx.objectStore(name).count();
+      count.onsuccess = () => { deviceOnly[name] = count.result; };
+    }
+    tx.oncomplete = () => resolve({ version: db.version, deviceOnly });
+    tx.onabort = () => reject(tx.error);
+  });
+}
 
 export const ActiveMsgStore = {
   async getGlobalConfig(): Promise<ActiveMsg2GlobalConfig> {

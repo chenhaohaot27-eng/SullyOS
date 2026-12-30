@@ -18,8 +18,11 @@
 
 import type { WorldProfile } from '../../types';
 import { nowInTimeZone } from '../timezone';
+import { openDB, worldTickLedgerId } from '../db';
 
 export type WorldTickSlot = 'latenight' | 'morning' | 'noon' | 'evening';
+export type WorldTick = Readonly<{ worldId: string; date: string; slot: WorldTickSlot }>;
+type TriggerCallback = (worldId: string, trigger: 'observe' | 'tick', tick?: WorldTick) => void | Promise<void>;
 
 const SLOTS_KEY = 'world_tick_slots';
 const FIRED_KEY = 'world_tick_fired';
@@ -78,10 +81,74 @@ const localNow = (tz?: string) => {
     };
 };
 
-let triggerCallback: ((worldId: string, trigger: 'observe' | 'tick') => void | Promise<void>) | null = null;
+// localStorage 只负责旧配额和快速跳过。两个窗口可能同时读到空配额，
+// 因此在同一个读写事务内按世界、当地日期和时段认领，提交后才允许调用。
+// 每个世界只保留四个时段各自最近的日期，防止迟到的旧事件回写。
+async function advanceTick(tick: WorldTick, phase: 'dispatched' | 'started'): Promise<boolean> {
+    const { worldId, date, slot } = tick;
+    const id = worldTickLedgerId(worldId);
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('living_world', 'readwrite');
+        const store = tx.objectStore('living_world');
+        const req = store.get(id);
+        let accepted = false;
+        tx.onabort = () => reject(tx.error || new Error('家园时段记录未保存'));
+        tx.oncomplete = () => resolve(accepted);
+        req.onsuccess = () => {
+            const row = req.result ?? { id, kind: 'tick', worldId, slots: {} };
+            if (row.kind !== 'tick' || row.worldId !== worldId || !row.slots) return tx.abort();
+            const previous = row.slots[slot];
+            if (phase === 'dispatched') {
+                if (previous && previous.date >= date) return;
+            } else if (previous?.date !== date || previous.phase !== 'dispatched') return;
+            row.slots[slot] = { date, phase };
+            store.put(row);
+            accepted = true;
+        };
+    });
+}
+
+/** 到期事件只允许在生成前消费一次。重读最新世界也不能把同一事件变成下一轮。 */
+export async function beginWorldTick(world: WorldProfile, tick?: WorldTick): Promise<boolean> {
+    if (!tick || tick.worldId !== world.id || !world.offlineTickSlots?.includes(tick.slot)) return false;
+    const { date, hour } = localNow(world.timeMode === 'sim' ? undefined : world.timezone);
+    if (date !== tick.date || !(hour >= SLOT_HOUR[tick.slot])) return false;
+    return advanceTick(tick, 'started');
+}
+
+let triggerCallback: TriggerCallback | null = null;
+const pending = new Set<string>();
 let visibilityListener: (() => void) | null = null;
 let focusListener: (() => void) | null = null;
 let mainThreadTimer: ReturnType<typeof setInterval> | null = null;
+
+async function dispatchTick(tick: WorldTick) {
+    const { worldId, date, slot } = tick;
+    pending.add(worldId);
+    try {
+        const claimed = await advanceTick(tick, 'dispatched');
+        // 异步等待期间其他世界可能已更新，不能把检查时的整张旧表写回。
+        const raw = load<SlotsMap>(SLOTS_KEY)[worldId];
+        if (!raw || !triggerCallback) return;
+        const { slots, tz } = normalizeEntry(raw);
+        const now = localNow(tz);
+        if (!slots.includes(slot) || now.date !== date || now.hour < SLOT_HOUR[slot]) return;
+        const firedMap = load<FiredMap>(FIRED_KEY);
+        const rec = firedMap[worldId];
+        if (rec?.date !== date) firedMap[worldId] = { date, fired: [] };
+        if (!firedMap[worldId].fired.includes(slot)) {
+            firedMap[worldId].fired.push(slot);
+            save(FIRED_KEY, firedMap);
+        }
+        if (claimed) await triggerCallback(worldId, 'tick', tick);
+    } catch (error) {
+        // 认领结果不明时不发起生成，不自动重发已派发的请求。
+        console.warn('[WorldHome] scheduled tick failed', error);
+    } finally {
+        pending.delete(worldId);
+    }
+}
 
 function checkDue() {
     if (!triggerCallback) return;
@@ -91,7 +158,7 @@ function checkDue() {
 
     for (const [worldId, raw] of Object.entries(slotsMap)) {
         const { slots, tz } = normalizeEntry(raw);
-        if (slots.length === 0) continue;
+        if (slots.length === 0 || pending.has(worldId)) continue;
         // 时段/日历日按这个世界自己的时区判定
         const { date, hour } = localNow(tz);
         let rec = firedMap[worldId];
@@ -102,10 +169,8 @@ function checkDue() {
         }
         for (const slot of slots) {
             if (rec.fired.includes(slot)) continue;
-            if (hour < SLOT_HOUR[slot]) continue;
-            rec.fired.push(slot);
-            changed = true;
-            void triggerCallback(worldId, 'tick');
+            if (!(hour >= SLOT_HOUR[slot])) continue;
+            void dispatchTick({ worldId, date, slot });
             // 一次 check 每个世界最多补一轮：链式 N 角色调用很贵，
             // 错过的多个时段隔分钟级轮询逐个补，不在同一瞬间叠加触发。
             break;
@@ -145,8 +210,12 @@ function detachListeners() {
 
 export const WorldScheduler = {
     /** 注册触发回调（应用启动时调一次）。 */
-    onTrigger(callback: (worldId: string, trigger: 'observe' | 'tick') => void | Promise<void>) {
+    onTrigger(callback: TriggerCallback | null) {
         triggerCallback = callback;
+        if (!callback) {
+            detachListeners();
+            return;
+        }
         if (Object.keys(load<SlotsMap>(SLOTS_KEY)).length > 0) {
             attachListeners();
             checkDue();

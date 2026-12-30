@@ -12,6 +12,7 @@ import type { EmbeddingConfig } from './types';
 /**
  * 单条文本向量化 — 返回 Float32Array 节省内存
  */
+import {recordApiCall} from '../apiCallLog';
 export async function getEmbedding(text: string, config: EmbeddingConfig): Promise<Float32Array> {
     const results = await getEmbeddings([text], config);
     return results[0];
@@ -41,7 +42,7 @@ export async function getEmbeddings(texts: string[], config: EmbeddingConfig): P
     // 多批并行发送，避免拆批后变成串行多往返拖慢检索（尤其硅基用户本来一次
     // 就发完）。但限制并发数，防止「重建全部记忆」(上百批) 一次性轰出去触发
     // 服务商限流 / 429。检索通常就 1~2 批 → 全并行 ≈ 1 个往返。
-    const MAX_CONCURRENCY = 5;
+    const MAX_CONCURRENCY = 3;
 
     const truncatedNotes: string[] = [];
     const safeTexts = texts.map((t, i) => {
@@ -123,6 +124,11 @@ async function callEmbeddingAPI(
         body.dimensions = config.dimensions;
     }
 
+    const start=Date.now();
+    const record=(ok:boolean,response?:any,status?:number)=>recordApiCall({
+        url,body:{model:config.model},status,ok,response:{usage:response?.usage},durationMs:Date.now()-start,
+        meta:{appName:'记忆宫殿',purpose:'向量化',interactionId:config.interactionId}
+    });
     try {
         const response = await fetch(url, {
             method: 'POST',
@@ -155,12 +161,16 @@ async function callEmbeddingAPI(
         // OpenAI 格式: data[].embedding[]
         // 按 index 排序确保顺序正确
         const sorted = [...data.data].sort((a: any, b: any) => a.index - b.index);
+        if (sorted.length!==input.length || sorted.some((row:any,i:number)=>row.index!==i ||
+            !Array.isArray(row.embedding) || !row.embedding.length || !row.embedding.every(Number.isFinite))) throw Error('无效向量序列');
+        record(true,data,response.status);
         return sorted.map((item: any) => item.embedding as number[]);
 
     } catch (err: any) {
         const status: number | undefined = err?.status;
-        // 参数类 4xx 重试同样的请求不会变好；网络错误 / 5xx / 429 才值得重试一次
-        const retryable = status === undefined || status >= 500 || status === 429;
+        record(false,undefined,status);
+        // Only an explicit rejection is safe to retry. A timeout may have been billed.
+        const retryable = status === 429;
         if (retryable && retryCount < 1) {
             console.warn(`⚡ [Embedding] Retry after error: ${err.message}`);
             await new Promise(r => setTimeout(r, 1000));

@@ -15,6 +15,7 @@ export { isSseResponseText, parseSseToCompletion } from './openAiStream';
 // 后者的 meta 通过下面 safeFetchJson 的第 5 个参数挂到 __sullyMeta 上传出去。
 import { appendDevDebugApiLog, makeDebugLogger } from './devDebug';
 import { getApiCallAmbientContext, recordApiCall, type ApiCallMeta } from './apiCallLog';
+import { fitRequest, requestLimits } from './requestBudget';
 import { completionOutcome } from './completionOutcome';
 
 const log = makeDebugLogger('api', 'SafeAPI');
@@ -65,6 +66,7 @@ export async function readBodyWithStreaming(
     });
     const result = finalizeReply(data);
     const content = result?.choices?.[0]?.message?.content;
+    if (isSse && content && completionOutcome(result).kind !== 'interrupted') Object.defineProperty(result, '__verifiedStream', { value: true });
     if (isSse && content && completionOutcome(result).kind !== 'interrupted') hooks.onDelta?.(content, content);
     return result;
 }
@@ -93,7 +95,13 @@ export async function safeFetchJson(
     const retryableStatuses = new Set([429, 500, 502, 503, 504]);
     let lastError: Error | null = null;
     const urlStr = String(url);
-    const automaticRetryLimit = isChatCompletionUrl(urlStr)
+    const chat=isChatCompletionUrl(urlStr);
+    const auxiliary=meta?.purpose==='重排';
+    if (chat && typeof options.body==='string' && !(options as any).__lemuriaFitted) {
+        const parsed=JSON.parse(options.body);
+        if (Array.isArray(parsed.messages)) options={...options,body:fitRequest(parsed,requestLimits(urlStr,String(parsed.model || ''))).serialized};
+    }
+    const automaticRetryLimit = chat
         ? 0
         : Math.max(0, Math.floor(Number(maxRetries) || 0));
     let lastStatus: number | undefined;
@@ -158,6 +166,8 @@ export async function safeFetchJson(
             const data = streamHooks || (isChatCompletionUrl(urlStr) && response.headers.get('content-type')?.includes('text/event-stream'))
                 ? await readBodyWithStreaming(response, streamHooks ?? {}, timing, attemptStartedAt)
                 : await safeResponseJson(response);
+            if (auxiliary) recordApiCall({requestId,url:urlStr,body:{model:JSON.parse(String(options.body)).model},
+                meta:logMeta,ok:true,status:response.status,response:{usage:data.usage},durationMs:Date.now()-attemptStartedAt});
             if (isChatCompletionUrl(urlStr)) {
                 // TTFT 拆分埋点：headers = 首包响应头到达（≈排队+prefill 起点），
                 // firstDelta = 第一段正文增量（≈真正的 TTFT，仅流式路径有），
@@ -165,11 +175,11 @@ export async function safeFetchJson(
                 const totalMs = Date.now() - attemptStartedAt;
                 console.log(`⏱ [API timing] headers=${headersMs}ms${timing.firstDeltaMs != null ? ` firstDelta=${timing.firstDeltaMs}ms` : ''} total=${totalMs}ms${streamHooks ? ' streamed=1' : ''}`);
                 appendDevDebugApiLog({
-                    url: urlStr,
+                    url: 'chat/completions',
                     method: options.method,
                     status: response.status,
-                    requestBody: options.body,
-                    response: data,
+                    requestBody: undefined,
+                    response: { usage: data?.usage },
                     durationMs: totalMs,
                     headersMs,
                     firstDeltaMs: timing.firstDeltaMs,
@@ -213,13 +223,15 @@ export async function safeFetchJson(
                 continue;
             }
 
+            if (auxiliary) recordApiCall({requestId,url:urlStr,meta:logMeta,ok:false,
+                status:lastStatus, durationMs:Date.now()-attemptStartedAt});
             if (isChatCompletionUrl(urlStr)) {
                 appendDevDebugApiLog({
-                    url: urlStr,
+                    url: 'chat/completions',
                     method: options.method,
                     status: lastStatus,
-                    requestBody: options.body,
-                    error: e,
+                    requestBody: undefined,
+                    error: new Error('请求未完成'),
                     durationMs: Date.now() - attemptStartedAt,
                 });
             }

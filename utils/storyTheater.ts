@@ -975,9 +975,13 @@ export const appendStoryUserTurn = (
 export const dedupeTheaterWorldbooks = (characters: CharacterProfile[]): MountedWorldbook[] => {
     const seen = new Set<string>();
     const output: MountedWorldbook[] = [];
-    for (const char of characters) {
-        // 分组共享世界书经 canonical 合并点并入（个人 + CharacterGroup.worldbookIds 引用）
-        for (const book of getEffectiveMountedWorldbooks(char)) {
+    // A group mounted by the first actor cannot override the next actor's personal book.
+    const personal = characters.flatMap(char=>char.mountedWorldbooks || []);
+    const names = new Set(personal.map(b=>b.title.trim().normalize('NFKC').toLowerCase()).filter(Boolean));
+    const shared = characters.flatMap(char=>getEffectiveMountedWorldbooks(char))
+        .filter(b=>!names.has(b.title.trim().normalize('NFKC').toLowerCase()));
+    for (const source of [personal,shared]) {
+        for (const book of source) {
             const keys = [
                 book.id ? `id:${book.id}` : '',
                 `body:${book.title.trim().toLocaleLowerCase()}\u0000${book.content.trim()}`,
@@ -988,6 +992,50 @@ export const dedupeTheaterWorldbooks = (characters: CharacterProfile[]): Mounted
         }
     }
     return output.sort((a, b) => (a.category || '').localeCompare(b.category || '', 'zh-CN') || a.title.localeCompare(b.title, 'zh-CN'));
+};
+
+/** 旧稿只有编号时，检查个人优先合并前的版本，避免把旧选择转给同号的另一份正文。 */
+export function resolveTheaterBookSelection(entry: StoryTheaterEntry, actors: CharacterProfile[]) {
+    const storyBooks = entry.storyBooks ?? dedupeTheaterWorldbooks(actors);
+    const pending = new Set(Array.isArray(entry.pendingWorldbookIds) ? entry.pendingWorldbookIds : []);
+    const selected = Array.isArray(entry.selectedWorldbookIds) ? entry.selectedWorldbookIds : [];
+    if (!entry.storyBooks && selected.length) {
+        const byId = new Map(storyBooks.map(book => [book.id, book]));
+        const chosen = new Set(selected);
+        for (const id of selected) if (!byId.has(id)) pending.add(id);
+        for (const actor of actors) {
+            const group = getEffectiveMountedWorldbooks({ ...actor, mountedWorldbooks: [] });
+            for (const item of [...(actor.mountedWorldbooks ?? []), ...group]) {
+                if (!chosen.has(item.id)) continue;
+                const book = byId.get(item.id);
+                if (!book || item.content !== book.content || item.title !== book.title) pending.add(item.id);
+            }
+        }
+    }
+    return {
+        storyBooks,
+        selectedWorldbookIds: selected.filter(id => !pending.has(id)),
+        pendingWorldbookIds: Array.from(pending),
+    };
+}
+
+/** 只在用户改动演员名单时更新书目。勾选对应具体正文，不能仅按编号转给另一版本。 */
+export const theaterBooksAfterCastChange = (
+    entry: StoryTheaterEntry,
+    characters: CharacterProfile[],
+    characterIds: string[],
+): Pick<StoryTheaterEntry, 'storyBooks' | 'selectedWorldbookIds'> => {
+    if (characterIds.length === entry.characterIds.length && characterIds.every(id => entry.characterIds.includes(id))) {
+        return { storyBooks: entry.storyBooks, selectedWorldbookIds: entry.selectedWorldbookIds };
+    }
+    const previous = entry.storyBooks ?? dedupeTheaterWorldbooks(characters.filter(c => entry.characterIds.includes(c.id)));
+    const before = new Map(previous.map(book => [book.id, book]));
+    const storyBooks = dedupeTheaterWorldbooks(characters.filter(c => characterIds.includes(c.id)));
+    const unchanged = new Set(storyBooks.filter(book => {
+        const old = before.get(book.id);
+        return old && old.title === book.title && old.content === book.content;
+    }).map(book => book.id));
+    return { storyBooks, selectedWorldbookIds: entry.selectedWorldbookIds.filter(id => unchanged.has(id)) };
 };
 
 export const buildStoryWorldbookScanMessages = (

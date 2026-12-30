@@ -1,3 +1,6 @@
+import { commitMeeting } from '../../utils/meetingSession';
+import { ReplyRecovery } from '../ReplyRecovery';
+import { classifyReplyError, labels } from '../../utils/chatReplyIssue';
 import React, { useState, useEffect, useRef, forwardRef, useImperativeHandle } from 'react';
 import { CharacterProfile, Message, DateState, DialogueItem, UserProfile, DateObservation } from '../../types';
 import Modal from '../../components/os/Modal';
@@ -99,10 +102,12 @@ interface DateSessionProps {
     userProfile: UserProfile;
     messages: Message[]; // The DB messages for history/novel mode
     peekStatus: string;  // Initial text from the Peek phase
+    meetingContext?: DateState['meetingContext'];
+    meetingVersion?: string;
     initialState?: DateState; // Resume state
     onSendMessage: (text: string) => Promise<string>; // Returns AI content
     onReroll: () => Promise<string>;
-    onExit: (currentState: DateState) => void;
+    onExit: (currentState: DateState) => Promise<boolean>;
     onEditMessage: (msg: Message) => void;
     onDeleteMessage: (msg: Message) => void;
     onDeleteMessages: (ids: number[]) => Promise<void>;
@@ -132,7 +137,7 @@ const DateSession: React.FC<DateSessionProps> = ({
     userProfile,
     messages, 
     peekStatus, 
-    initialState,
+    initialState, meetingContext, meetingVersion,
     onSendMessage, 
     onReroll, 
     onExit,
@@ -708,7 +713,8 @@ const DateSession: React.FC<DateSessionProps> = ({
         } catch (e: any) {
             // onSendMessage 内部含 API 调用 + 回复后处理, 抛错不一定是网络。用中性文案, 不误导成"连接中断"。
             setPendingRetryText(text);
-            setCurrentText(`(出错了: ${e?.message || '未知错误'})`);
+            setInput(text);
+            setCurrentText(labels[classifyReplyError(e, 'REQUEST')]);
             setShowInputBox(true);
         } finally {
             setIsTyping(false);
@@ -729,13 +735,14 @@ const DateSession: React.FC<DateSessionProps> = ({
         } catch(e: any) {
             // 父级 handleReroll 只抛不提示；这里不给反馈的话，点了「重新生成」
             // 没动静用户会以为没点上（旧版更糟：消息已被删还毫无提示）
-            addToast(`重新生成失败: ${e?.message || '未知错误'}`, 'error');
+            addToast(labels[classifyReplyError(e, 'REQUEST')], 'error');
         } finally {
             setIsTyping(false);
         }
     };
 
     const buildCurrentState = (): DateState => ({
+        meetingContext, meetingVersion,
         sourceMessageId: [...messages].reverse().find(m => m.role === 'assistant')?.id,
         dialogueQueue,
         dialogueBatch,
@@ -751,8 +758,11 @@ const DateSession: React.FC<DateSessionProps> = ({
         observation: observation || undefined,
     });
 
-    const handleExitClick = () => {
-        onExit(buildCurrentState());
+    const explicitExit = useRef(false);
+    const handleExitClick = async () => {
+        if (explicitExit.current) return;
+        explicitExit.current = true;
+        if (!await onExit(buildCurrentState())) explicitExit.current = false;
     };
 
     // Auto-save: persist date state so refresh/close doesn't lose progress
@@ -764,9 +774,16 @@ const DateSession: React.FC<DateSessionProps> = ({
     useEffect(() => {
         // Direct DB save — works during beforeunload when React state updates are useless
         const saveStateToDB = () => {
+            // A second unmount save would invalidate the just-confirmed snapshot.
+            if (explicitExit.current) return;
             try {
                 const state = stateRef.current();
-                DB.saveCharacter({ ...charRef.current, savedDateState: state });
+                const charId = charRef.current.id;
+                void commitMeeting(charId, { kind:'save', state }).then(() => {
+                    window.dispatchEvent(new CustomEvent('meeting-progress-saved', { detail: { charId } }));
+                }).catch(() => {
+                    // An old background tab must never replace a newer scene.
+                });
             } catch (e) { /* best-effort */ }
         };
 
@@ -780,9 +797,7 @@ const DateSession: React.FC<DateSessionProps> = ({
         // Periodic auto-save every 30s
         const interval = setInterval(saveStateToDB, 30000);
 
-        // 见面「继续上次」崩溃自愈：只要会话稳定挂载并渲染了一小段时间没崩，
-        // 就撤销 DateApp 在恢复前武装的哨兵——证明这份快照能安全加载。若 iOS WebKit
-        // 在此之前把内容进程撑崩（进程级崩溃，不会跑下面的卸载 cleanup），哨兵留存，
+        // Stable mount clears the resume warning. It never authorizes deleting a snapshot.
         // 下次进见面即被检出并丢弃这份有毒快照。新会话（无 initialState）无哨兵，clear 为空操作。
         const settleTimer = setTimeout(() => clearDateResumeAttempt(), 2500);
 
@@ -1211,6 +1226,7 @@ const DateSession: React.FC<DateSessionProps> = ({
                 )}
                 {showInputBox && (
                     <div className={`w-[90%] min-w-0 max-w-lg backdrop-blur-xl rounded-2xl p-2 flex gap-2 shadow-2xl animate-fade-in mb-8 pointer-events-auto ${char.dateLightReading ? 'bg-stone-100 border border-stone-300' : 'bg-white/10 border border-white/20'}`} onClick={(e) => e.stopPropagation()}>
+                        {!isTyping && <ReplyRecovery actor={char.id} surface="date" />}
                         <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={isTyping ? "等待回应..." : "输入对话..."} disabled={isTyping} className={`min-w-0 flex-1 bg-transparent px-3 sm:px-4 py-3 outline-none font-light resize-none h-14 no-scrollbar leading-tight ${char.dateLightReading ? 'text-stone-800 placeholder:text-stone-400' : 'text-white placeholder:text-white/30'}`} autoFocus />
                         {(() => {
                             const retryText = pendingRetryText || getPendingReplyText(messages);

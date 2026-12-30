@@ -3,6 +3,7 @@ import { extractJson, parseCharBeat, parseNpcScene, storyTimeLabel, buildModeRul
 import { applyRelationshipDeltas, collectSeeds, buildSummary, dropDuplicatePosts } from './engine';
 import { ensureThreads, applyBeatToThreads, applyNpcGroupLines, applyNpcDms, npcInboxes, dmThreadsOf, groupThreadOf, formatThreadForPrompt, dmThreadId, GROUP_THREAD_ID } from './threads';
 import { WorldScheduler } from './scheduler';
+import { DB } from '../db';
 import type { CharacterProfile, WorldProfile } from '../../types';
 
 // scheduler 的 attachListeners 会访问 document/window（node 环境下没有），补最简 stub。
@@ -623,14 +624,15 @@ describe('动态去重 dropDuplicatePosts', () => {
 });
 
 describe('WorldScheduler', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
+        await DB.deleteDB();
         localStorage.removeItem('world_tick_slots');
         localStorage.removeItem('world_tick_fired');
-        vi.useFakeTimers();
+        vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     });
     afterEach(() => {
+        WorldScheduler.onTrigger(null);
         vi.useRealTimers();
-        WorldScheduler.onTrigger(() => {});
     });
 
     it('reconcile：今天已过去的时段视为已耗尽，不补火（防止配置完瞬间连烧）', () => {
@@ -643,7 +645,7 @@ describe('WorldScheduler', () => {
         expect(fired).toEqual([]); // 不立即触发
     });
 
-    it('latenight 时段：凌晨 2 点后起火', () => {
+    it('latenight 时段：凌晨 2 点后起火', async () => {
         vi.setSystemTime(new Date('2026-06-11T01:00:00'));
         const fired: string[] = [];
         WorldScheduler.onTrigger((id, trigger) => { fired.push(`${id}:${trigger}`); });
@@ -652,10 +654,10 @@ describe('WorldScheduler', () => {
         expect(fired).toEqual([]);
         vi.setSystemTime(new Date('2026-06-11T02:30:00'));
         vi.advanceTimersByTime(61_000);
-        expect(fired).toEqual(['w1:tick']);
+        await vi.waitFor(() => expect(fired).toEqual(['w1:tick']));
     });
 
-    it('到点触发当天未跑的时段，且每时段一天最多一次', () => {
+    it('到点触发当天未跑的时段，且每时段一天最多一次', async () => {
         vi.setSystemTime(new Date('2026-06-11T08:00:00'));
         const fired: string[] = [];
         WorldScheduler.onTrigger((id, trigger) => { fired.push(`${id}:${trigger}`); });
@@ -663,12 +665,12 @@ describe('WorldScheduler', () => {
         expect(fired).toEqual([]);
         vi.setSystemTime(new Date('2026-06-11T09:30:00'));
         vi.advanceTimersByTime(61_000); // 主线程轮询
-        expect(fired).toEqual(['w1:tick']);
+        await vi.waitFor(() => expect(fired).toEqual(['w1:tick']));
         vi.advanceTimersByTime(10 * 61_000); // 同一天不再重复
         expect(fired).toEqual(['w1:tick']);
     });
 
-    it('跨天后时段配额重置', () => {
+    it('跨天后时段配额重置', async () => {
         vi.setSystemTime(new Date('2026-06-11T10:00:00'));
         const fired: string[] = [];
         WorldScheduler.onTrigger(() => { fired.push('x'); });
@@ -677,7 +679,7 @@ describe('WorldScheduler', () => {
         expect(fired).toHaveLength(0);
         vi.setSystemTime(new Date('2026-06-12T09:30:00')); // 第二天早上
         vi.advanceTimersByTime(61_000);
-        expect(fired).toHaveLength(1);
+        await vi.waitFor(() => expect(fired).toHaveLength(1));
     });
 
     it('移除世界后清掉残留', () => {
@@ -698,7 +700,7 @@ describe('WorldScheduler', () => {
         expect(fired['los-angeles']).toEqual({ date: '2026-06-10', fired: ['noon'] }); // 洛杉矶 17:30
     });
 
-    it('兼容旧版 slot[] 存储格式', () => {
+    it('兼容旧版 slot[] 存储格式', async () => {
         vi.setSystemTime(new Date(2026, 5, 11, 9, 30));
         localStorage.setItem('world_tick_slots', JSON.stringify({ legacy: ['morning'] }));
         localStorage.setItem('world_tick_fired', JSON.stringify({
@@ -706,10 +708,10 @@ describe('WorldScheduler', () => {
         }));
         const fired: string[] = [];
         WorldScheduler.onTrigger((id) => { fired.push(id); });
-        expect(fired).toEqual(['legacy']);
+        await vi.waitFor(() => expect(fired).toEqual(['legacy']));
     });
 
-    it('同一日内换时区会重算配额，未来时段仍能在新时区触发', () => {
+    it('同一日内换时区会重算配额，未来时段仍能在新时区触发', async () => {
         vi.setSystemTime(new Date('2026-06-11T12:00:00.000Z')); // 东京 21:00，洛杉矶 05:00
         const fired: string[] = [];
         WorldScheduler.onTrigger((id) => { fired.push(id); });
@@ -721,6 +723,6 @@ describe('WorldScheduler', () => {
 
         vi.setSystemTime(new Date('2026-06-12T04:30:00.000Z')); // 洛杉矶仍是 6/11，21:30
         vi.advanceTimersByTime(61_000);
-        expect(fired).toEqual(['w1']);
+        await vi.waitFor(() => expect(fired).toEqual(['w1']));
     });
 });

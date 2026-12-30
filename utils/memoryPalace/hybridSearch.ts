@@ -7,7 +7,8 @@
 import type { EmbeddingConfig, MemoryNode, MemoryRoom, MemoryVector, ScoredMemory, RemoteVectorConfig } from './types';
 import { MemoryNodeDB } from './db';
 import { getEmbedding } from './embedding';
-import { vectorSearch } from './vectorSearch';
+import { eligible } from './evidence';
+import { vectorSearch, rankLocal, isRemoteSearchBroken, type VectorSearchResult } from './vectorSearch';
 import { bm25Search, bm25SearchIndexed, bm25SearchDualRun } from './bm25';
 import { bm25Index } from './bm25Index';
 import { calculateEffectiveImportance } from './consolidation';
@@ -88,6 +89,7 @@ export interface HybridSearchPrefetch {
     allNodes?: MemoryNode[];
     /** 角色全量 MemoryVector；仅用于本地向量路径，远程路径不消费 */
     allVectors?: MemoryVector[];
+    ranked?: VectorSearchResult[];
 }
 
 /**
@@ -118,10 +120,11 @@ export async function hybridSearch(
     // 落在 study 房间，imp 衰减过）。
     // 结论：候选池不应作为召回广度的旋钮。精准度靠 per-message 多路搜
     // + imp floor 在 pipeline 层解决，候选池 30 已足够。
-    const vectorResults = await vectorSearch(queryVector, charId, 0.3, 30, remoteVectorConfig, prefetch?.allVectors);
-
-    // 3. BM25 搜索（排除 archived 节点 —— 它们已被压入 EventBox summary）
-    const allNodes = prefetch?.allNodes ?? await MemoryNodeDB.getByCharId(charId);
+    const allNodes = prefetch?.allNodes ?? (await MemoryNodeDB.getByCharId(charId)).filter(eligible);
+    const remote = remoteVectorConfig?.enabled && remoteVectorConfig.initialized && !isRemoteSearchBroken();
+    const vectorResults = prefetch?.ranked ?? (remote || prefetch?.allVectors
+        ? await vectorSearch(queryVector,charId,0.3,30,remoteVectorConfig,prefetch?.allVectors)
+        : (await rankLocal([queryVector],allNodes))[0]);
     const searchableNodes = allNodes.filter(n => (n.embedded || n.deletionRevision) && !n.archived);
 
     // 倒排索引按"全量节点"构建（含 archived / 未 embedded），unarchive 后立即可搜，
@@ -152,7 +155,8 @@ export async function hybridSearch(
 
     for (const vr of vectorResults) {
         // 优先使用本地完整 node（含 eventBoxId / archived 等最新状态）
-        const fullNode = localNodeMap.get(vr.node.id) || vr.node;
+        const fullNode = localNodeMap.get(vr.node.id);
+        if (!fullNode) continue;
         // 二次保险：本地态显示 archived → 跳过（远程刚被 archive 但 RPC 未及时反映的情况）
         if (fullNode.archived) continue;
         scoreMap.set(vr.node.id, {

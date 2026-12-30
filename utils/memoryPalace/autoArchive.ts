@@ -68,8 +68,7 @@ function persistAutoArchiveResultImpl(
     }
 
     return enqueuePersist(charId, async () => {
-        const allCharacters = await DB.getAllCharacters();
-        const character = allCharacters.find(item => item.id === charId);
+        const character = await DB.getCharacter(charId);
         if (!character?.memoryPalaceEnabled || !character.autoArchiveEnabled) {
             return { fragments: 0, changed: false };
         }
@@ -153,11 +152,10 @@ function repairMissingAutoArchiveMemoriesImpl(
     charId: string,
 ): Promise<{ fragments: number; changed: boolean }> {
     return enqueuePersist(charId, async () => {
-        const [allCharacters, nodes] = await Promise.all([
-            DB.getAllCharacters(),
+        const [character, nodes] = await Promise.all([
+            DB.getCharacter(charId),
             MemoryNodeDB.getByCharId(charId),
         ]);
-        const character = allCharacters.find(item => item.id === charId);
         if (!character?.memoryPalaceEnabled || !character.autoArchiveEnabled) {
             return { fragments: 0, changed: false };
         }

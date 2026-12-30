@@ -4,6 +4,7 @@ import type {
 } from '../../types';
 
 export interface ResolvedMemoryPalaceWaterline {
+    strategy?: MemoryPalaceWaterlineConfig['strategy'];
     preset: MemoryPalaceWaterlinePreset;
     hotZoneSize: number;
     bufferThreshold: number;
@@ -51,12 +52,13 @@ export const resolveMemoryPalaceWaterline = (
     config?: MemoryPalaceWaterlineConfig,
 ): ResolvedMemoryPalaceWaterline => {
     const preset = config?.preset;
+    const mode = config?.strategy === 'continuous' ? { strategy: 'continuous' as const } : {};
     if (preset === 'balanced' || preset === 'offline' || preset === 'online') {
-        return { ...MEMORY_PALACE_WATERLINE_PRESETS[preset] };
+        return { ...MEMORY_PALACE_WATERLINE_PRESETS[preset], ...mode };
     }
     if (preset === 'custom') {
         return {
-            preset: 'custom',
+            ...mode, preset: 'custom',
             hotZoneSize: clampInteger(
                 config?.hotZoneSize,
                 DEFAULT_MEMORY_PALACE_WATERLINE.hotZoneSize,

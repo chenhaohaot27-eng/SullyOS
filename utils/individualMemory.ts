@@ -5,14 +5,20 @@ import { messageLogText } from './groupChat/format';
 type Actor = Pick<CharacterProfile, 'id' | 'name'>;
 export const evidence = ['亲历', '目击', '旁听', '转述', '推测', '心事'] as const;
 export type Note = { owner: string; peer?: string; kind: typeof evidence[number]; text: string };
+// iPhone acceptance release: keep new fact and relationship injection in
+// local development until call and push delivery have passed handoff checks.
+export const allowCallAndPushState = import.meta.env?.DEV === true;
 export const NORMAL_CHAT_STYLE = '\n【当前是手机聊天】只发送对方能在聊天气泡中读到的话。经历只影响态度，别续写场景、旁白、第三人称动作或舞台说明。表情、正常括号、既有功能标签及指定翻译格式照常。\n';
 const clean = (s: string) => s.replace(/[\r\n|<>]/g, ' ').trim().slice(0, 180);
+export function unverifiedPast(text:string) {
+    return /以前|小时候|当年|曾经|从前|那年|当初|几年前|上辈子|过去我们|记得那|那次我们|梦到|梦见|假如|幻想|想象/.test(text);
+}
 export function memoryInstruction(cast: Actor[]) {
     return [
         '【个人经历附录】所有正文和附加栏目写完后，最后另起一行输出一组 <memories> 和 </memories>，其中每行四列，半角竖线分隔：',
         '知情人编号|亲历/目击/旁听/转述/推测/心事（只选一种）|互动对象编号或-|第一人称简记',
         '编号：' + cast.map((a, i) => 'P' + (i + 1) + '=' + clean(a.name)).join('，'),
-        '每条只限本轮实际发生且该人能知晓的事。缺席、离开、没听见、仅被提及的人不写。单独对话和内心不可分享。自己的心事独立一条；转述只写听到的版本和来源。不得把猜测写成事实。',
+        '只记录本层新进展，不以回忆、设想、梦境或转述补写共同前史。每条只限本轮实际发生且该人能知晓的事。缺席、离开、没听见、仅被提及的人不写。单独对话和内心不可分享。自己的心事独立一条；转述只写听到的版本和来源。不得把猜测写成事实。',
         '按人设分别记下人物之间的具体承诺、时间、态度变化及对象。双方分别判断，不对称，不要求玩家在场。每人至多四条，每条少于100字。无可记内容则标签内留空。不要复述格式说明。',
     ].join('\n');
 }
@@ -37,12 +43,14 @@ export function splitExperience(raw: string, cast: Actor[]) {
 }
 
 // Never infer visibility from the cast, a chapter title, an archive or a name match.
-export function notesFor(message: Message, owner: string, entry: StoryTheaterEntry, withinStory = false): Note[] {
+export function notesFor(message: Message, owner: string, entry: StoryTheaterEntry, withinStory = false, forEditing=false): Note[] {
     if (message.charId !== 'story-theater:' + entry.id || message.metadata?.source !== 'story_theater'
         || !entry.characterIds.includes(owner) || (!withinStory && entry.writesToCharacterMemory !== true && message.metadata?.shareExperience !== true)) return [];
     const rows = message.metadata?.personalNotes;
     return Array.isArray(rows) ? rows.filter(n => n?.owner === owner && evidence.includes(n.kind)
-        && typeof n.text === 'string' && n.text.trim() && (!n.peer || entry.characterIds.includes(n.peer))) : [];
+        && typeof n.text === 'string' && n.text.trim()
+        && (forEditing || message.metadata?.notesConfirmed || !['亲历','目击'].includes(n.kind) || !unverifiedPast(n.text))
+        && (!n.peer || entry.characterIds.includes(n.peer))) : [];
 }
 export const describeNote = (note: Note) => {
     const peer = getCharNameById(note.peer);
@@ -50,8 +58,9 @@ export const describeNote = (note: Note) => {
 };
 export const legacyMirror = (m: Message) => m.metadata?.source === 'story_theater_memory';
 export const canReadGroup = (m: Message, owner: string) =>
-    m.metadata?.groupAudience === undefined || (Array.isArray(m.metadata.groupAudience) && m.metadata.groupAudience.includes(owner));
-export const publicToAll = (m: Message, members: string[]) => members.every(id => canReadGroup(m, id));
+    !!owner && (Array.isArray(m.metadata?.groupAudience) ? m.metadata.groupAudience.includes(owner)
+        : m.metadata?.groupAudience === undefined && m.role === 'assistant' && m.charId === owner);
+export const publicToAll = (m: Message, members: string[]) => members.length > 0 && members.every(id => canReadGroup(m, id));
 export const plainChat = (m: Message) => !legacyMirror(m) && !['date', 'story_theater'].includes(m.metadata?.source);
 
 // Use actual words from a meeting, never an assistant turn as an example of texting.
@@ -100,11 +109,22 @@ export async function personalRecords(owner: string, query: string, options: Rec
         if (!Array.isArray(entry.characterIds) || !entry.characterIds.includes(owner)) continue;
         const same = entry.id === current?.id;
         // Only retain the actor's small excerpts in memory, not the story bodies.
-        await DB.scanPersonalHistory('story-theater:' + entry.id, m => {
+        await DB.scanStoryNotes('story-theater:' + entry.id, owner, m => {
             if (m.groupId || m.id === options.excludeId || m.id < (options.sinceId || 0) || m.timestamp > Date.now()) return;
             const t = entry.writesToCharacterMemory ? memoryTimestampForCharacter(entry, owner, m.timestamp) : m.timestamp;
             if (!same && t > Date.now()) return;
-            for (const n of notesFor(m, owner, entry, same)) rows.push({ t, id: m.id, story: true, line: '[剧情]' + describeNote(n) });
+            const direct = notesFor(m, owner, entry, same);
+            for (const n of direct) rows.push({ t, id: m.id, story: true, line: '[剧情]' + describeNote(n) });
+            if (!same && !direct.length && m.metadata?.theaterArchived && Array.isArray(m.metadata.storyTransfers)) {
+                const transfer = (m.metadata.storyTransfers as import('./storyContinuity').Transfer[]).find(r =>
+                    r.owner === owner && r.mode === 'daily' && entry.archives?.some(a=>a.id===r.archive &&
+                        a.fromMessageId<=m.id && m.id<=a.toMessageId));
+                if (!transfer) return;
+                const when = Date.parse(transfer.date+'T00:00:00');
+                const visible = notesFor(m, owner, entry, true);
+                if (when <= Date.now() && JSON.stringify(visible) === JSON.stringify(transfer.notes))
+                    for (const n of visible) rows.push({ t:when, id:m.id, story:true, line:'[剧情转入 · '+transfer.date+']'+describeNote(n) });
+            }
         });
     }
     // 群里「到了」「嗯」这样没有关键词的消息，也要接得上最近一次亲历。

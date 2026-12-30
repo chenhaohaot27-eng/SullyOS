@@ -37,10 +37,13 @@ const warmLazy = (Comp: PreloadableLazy): void => {
     const payload: any = (Comp as any)?._payload;
     const init: any = (Comp as any)?._init;
     if (!payload || typeof init !== 'function' || payload._status !== LAZY_UNINITIALIZED) {
-      Comp.preload(); // 已在加载/已加载，或拿不到内部结构 → 仅预热 Vite 模块
+      void Comp.preload().catch(() => {}); // 已在加载/已加载，或拿不到内部结构 → 仅预热 Vite 模块
       return;
     }
-    init(payload); // 触发下载 + 解析负载
+    // React.lazy throws the pending Promise on its first read.
+    try { init(payload); } catch (pending) {
+      if (payload._status !== LAZY_PENDING || pending !== payload._result) return;
+    }
     // 关键防护：若空闲预取阶段加载失败，把负载复位为「未初始化」，避免该 App 被永久钉死为错误态；
     // 真正打开时按 React 正常流程重试（再失败才交给错误边界），与预取前行为一致。
     const thenable = payload._result;
@@ -53,7 +56,7 @@ const warmLazy = (Comp: PreloadableLazy): void => {
       });
     }
   } catch {
-    try { Comp.preload(); } catch { /* ignore */ }
+    try { void Comp.preload().catch(() => {}); } catch { /* ignore */ }
   }
 };
 
@@ -138,7 +141,8 @@ const APP_BY_ID: Partial<Record<AppID, PreloadableLazy>> = {
 setAppPayloadWarmer((id: AppID) => { const c = APP_BY_ID[id]; if (c) warmLazy(c); });
 
 import { Like520Controller, shouldShowLike520Popup } from './Like520Event';
-import { UpdateNotificationController, shouldShowUpdateNotification } from './UpdateNotificationEvent';
+const UpdateNotificationController = lazy(() => import('./UpdateNotificationEvent')
+    .then(module => ({ default: module.UpdateNotificationController })));
 import { WorkerUpdateReminderController, shouldShowWorkerUpdateReminder, rearmWorkerUpdateReminder } from './WorkerUpdateReminderEvent';
 import { InstantPushSunsetController, shouldShowInstantPushSunsetNotice } from './InstantPushSunsetEvent';
 import { loadInstantConfig, probeInstantWorkerVersion } from '../utils/instantPushClient';
@@ -621,10 +625,13 @@ const PhoneShell: React.FC = () => {
     if (updateNoticeAsked.current) return;
     if (showDisclaimer || showImportRecoveryPrompt || showAuthorLetter || showUpdateNotification) return;
     if (!isDataLoaded || isLocked) return;
-    if (shouldShowUpdateNotification()) {
+    let active = true;
+    void import('./UpdateNotificationEvent').then(module => {
+      if (!active) return;
       updateNoticeAsked.current = true;
-      setShowUpdateNotification(true);
-    }
+      if (module.shouldShowUpdateNotification()) setShowUpdateNotification(true);
+    }).catch(() => { if (active) updateNoticeAsked.current = true; });
+    return () => { active = false; };
   }, [showDisclaimer, showImportRecoveryPrompt, showAuthorLetter, showUpdateNotification, isDataLoaded, isLocked]);
 
   // 520 特别活动弹窗（2026-05-20 当天，且没被 dismiss / completed）
@@ -1059,7 +1066,9 @@ const PhoneShell: React.FC = () => {
 
        {/* 见面 · 剧情首映：解锁后一次性出现 */}
        {!showDisclaimer && !showImportRecoveryPrompt && !showAuthorLetter && showUpdateNotification && (
-         <UpdateNotificationController onClose={() => setShowUpdateNotification(false)} />
+         <AppErrorBoundary onCloseApp={() => setShowUpdateNotification(false)} resetKey="update-notice">
+           <Suspense fallback={null}><UpdateNotificationController onClose={() => setShowUpdateNotification(false)} /></Suspense>
+         </AppErrorBoundary>
        )}
 
        {/* 520 特别活动弹窗（2026-05-20 当天，一次性） */}

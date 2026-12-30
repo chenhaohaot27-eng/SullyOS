@@ -9,6 +9,7 @@
 import type {
   PixelAsset,
   PixelHomeMapLayout,
+  PixelHomePreset,
   PixelRoomLayout,
   PixelHomeState,
   PixelRoomMetadata,
@@ -311,12 +312,27 @@ export const PixelRoomDB = {
     return true;
   },
 
-  async deleteRoom(charId: string, roomId: string): Promise<boolean> {
-    const current = await this.getAllForChar(charId);
-    if (!current || current.length <= 1 || !current.some(room => room.id === roomId)) return false;
-    await this.saveAllForChar(charId, current.filter(room => room.id !== roomId));
-    await PixelLayoutDB.delete(charId, roomId);
-    return true;
+  async deleteRoom(charId: string, roomId: string, preview?: PixelRoomLayout): Promise<boolean> {
+    const db = await openDB();
+    return new Promise((resolve,reject)=>{
+      const tx = db.transaction(STORE_LAYOUTS,'readwrite');
+      const store = tx.objectStore(STORE_LAYOUTS);
+      const meta = store.get([charId, ROOM_METADATA_ID]);
+      const layout = store.get([charId,roomId]);
+      let removed = false;
+      tx.oncomplete = () => resolve(removed);
+      tx.onabort = () => reject(tx.error || Error('房间已改变，请重新确认'));
+      layout.onsuccess = ()=>{
+        const current: PixelRoomMetadataRecord = meta.result;
+        if (!current || current.rooms.length<=1 || !current.rooms.some(r=>r.id===roomId)) return;
+        if (preview && JSON.stringify(layout.result)!==JSON.stringify(preview)) return tx.abort();
+        const rooms = normalizeRoomMetadata(current.rooms.filter(room=>room.id!==roomId));
+        const mapLayout = current.mapLayout && {...current.mapLayout, rooms:current.mapLayout.rooms.filter(r=>r.roomId!==roomId)};
+        store.put({...current,rooms,mapLayout:mapLayout?.rooms.length?mapLayout:undefined,lastUpdatedAt:Date.now()});
+        store.delete([charId,roomId]);
+        removed = true;
+      };
+    });
   },
 
   async reorderRooms(charId: string, orderedIds: string[]): Promise<boolean> {
@@ -334,6 +350,11 @@ export const PixelRoomDB = {
     replaceExisting = false,
   ): Promise<PixelRoomMetadata[]> {
     const existing = await this.getAllForChar(charId);
+    return this.saveAllForChar(charId, mergedRooms(existing, rooms, replaceExisting));
+  },
+};
+
+function mergedRooms(existing: PixelRoomMetadata[]|null, rooms: PixelRoomPreset[], replaceExisting: boolean) {
     const presetHasMetadata = rooms.some(room => (
       room.name != null || room.order != null || room.width != null || room.height != null
     ));
@@ -353,9 +374,8 @@ export const PixelRoomDB = {
         height: clampDimension(presetRoom.height, fallback.height),
       });
     }
-    return this.saveAllForChar(charId, Array.from(byId.values()));
-  },
-};
+    return normalizeRoomMetadata(Array.from(byId.values()));
+}
 
 // ─── 内置默认家园预设 ──────────────────────────────
 
@@ -384,6 +404,11 @@ async function trySeedDefaultHome(charId: string): Promise<boolean> {
       const resp = await fetch(url, { cache: 'no-store' });
       if (!resp.ok) continue;
       preset = await resp.json();
+      if (url.endsWith('/default.json') && (!Array.isArray(preset?.rooms) ||
+          preset.rooms.some((r:PixelRoomPreset)=>!isLegacyPixelRoomId(r.roomId)))) {
+        preset = null;
+        continue;
+      }
       if (preset && Array.isArray(preset.rooms) && preset.rooms.length > 0) break;
       preset = null;
     } catch {
@@ -392,42 +417,7 @@ async function trySeedDefaultHome(charId: string): Promise<boolean> {
   }
   if (!preset) return false;
 
-  // 导入资产（跳过已存在的）
-  if (Array.isArray(preset.assets) && preset.assets.length > 0) {
-    const existingAssets = await PixelAssetDB.getAll();
-    const existingIds = new Set(existingAssets.map(a => a.id));
-    const toSave = preset.assets
-      .filter((a: any) => a && a.id && !existingIds.has(a.id))
-      .map((a: any) => ({
-        ...a,
-        originalImage: a.pixelImage,
-        createdAt: Date.now(),
-        tags: ['default'],
-      }));
-    if (toSave.length > 0) await PixelAssetDB.saveBatch(toSave);
-  }
-
-  // 导入房间布局
-  const layouts: PixelRoomLayout[] = preset.rooms.map((r: any) => ({
-    roomId: r.roomId,
-    charId,
-    furniture: r.furniture || [],
-    wallColor: r.wallColor,
-    floorColor: r.floorColor,
-    ambiance: r.ambiance,
-    wallFillMode: r.wallFillMode,
-    wallOffsetX: r.wallOffsetX,
-    wallOffsetY: r.wallOffsetY,
-    floorFillMode: r.floorFillMode,
-    floorOffsetX: r.floorOffsetX,
-    floorOffsetY: r.floorOffsetY,
-    lastUpdatedAt: Date.now(),
-    lastDecoratedBy: 'character' as const,
-  }));
-  if (layouts.length === 0) return false;
-  await PixelRoomDB.mergePresetRooms(charId, preset.rooms);
-  if (preset.mapLayout) await PixelRoomDB.saveMapLayoutForChar(charId, preset.mapLayout);
-  await PixelLayoutDB.saveBatch(layouts);
+  await commitPreset(preset, charId, true);
   return true;
 }
 
@@ -522,4 +512,62 @@ export async function getOrCreateHomeState(charId: string): Promise<PixelHomeSta
     lastLLMDecoration: 0,
     mapLayout,
   };
+}
+
+// A preset is a unit. Never expose half a room catalog, or replace a different
+// character's artwork just because the imported file reused an asset ID.
+export async function commitPreset(preset: PixelHomePreset, charId: string, seed = false): Promise<number> {
+  const assets = preset.assets ?? [];
+  const ids = preset.rooms.map(r=>r.roomId);
+  if (!charId || !ids.length || ids.some(id=>!id || id!==id.trim() || id===ROOM_METADATA_ID)
+      || new Set(ids).size!==ids.length) throw Error('房间编号重复或缺失');
+  if (!Array.isArray(assets) || new Set(assets.map(a=>a.id)).size!==assets.length ||
+      assets.some(a=>!a.id?.trim() || !a.pixelImage)) throw Error('素材编号重复或图片缺失');
+  const map = normalizePixelHomeMapLayout(preset.mapLayout);
+  if (preset.mapLayout && (!map || map.rooms.length!==preset.mapLayout.rooms.length ||
+      new Set(map.rooms.map(r=>r.roomId)).size!==map.rooms.length)) throw Error('总图房间无效');
+  const db = await openDB();
+  return new Promise<number>((resolve,reject)=>{
+    const tx = db.transaction([STORE_LAYOUTS,STORE_ASSETS],'readwrite');
+    const layouts = tx.objectStore(STORE_LAYOUTS), library = tx.objectStore(STORE_ASSETS);
+    const metadata = layouts.get([charId,ROOM_METADATA_ID]);
+    const existing = layouts.index('charId').getAll(charId);
+    const all = library.getAll();
+    let added = 0, failure:unknown;
+    tx.onabort = ()=>reject(failure || tx.error || Error('导入中断'));
+    tx.oncomplete = ()=>resolve(added);
+    all.onsuccess = ()=>{
+      try {
+        const previous: PixelRoomMetadataRecord|undefined = metadata.result;
+        if (seed && (previous || !layoutsLookUntouched(existing.result))) return;
+        const rooms = mergedRooms(previous?.rooms??null,preset.rooms,preset.replaceRoomCatalog===true);
+        if (map && !pixelHomeMapLayoutMatchesRooms(map, rooms)) throw Error('总图含未知房间');
+        const images = new Map<string,string>(all.result.map(a=>[a.id,a.pixelImage]));
+        for (const a of assets) {
+          if (images.has(a.id)) {
+            if (images.get(a.id)!==a.pixelImage) throw Error('同编号素材内容不同，已取消导入');
+            continue;
+          }
+          library.add({...a,originalImage:a.pixelImage,createdAt:Date.now(),tags:[seed?'default':'imported']});
+          added++;
+          images.set(a.id,a.pixelImage);
+        }
+        for (const r of preset.rooms) {
+          if (!Array.isArray(r.furniture) || r.furniture.some(f=>!f || (f.assetId && !images.has(f.assetId))))
+            throw Error('房间家具或引用的素材缺失');
+          const layout: PixelRoomLayout = {
+            roomId:r.roomId, charId, furniture:r.furniture, wallColor:r.wallColor||'#f1e4d0',
+            floorColor:r.floorColor||'#b69b78', ambiance:r.ambiance||'',
+            wallFillMode:r.wallFillMode, wallOffsetX:r.wallOffsetX, wallOffsetY:r.wallOffsetY,
+            floorFillMode:r.floorFillMode, floorOffsetX:r.floorOffsetX, floorOffsetY:r.floorOffsetY,
+            lastUpdatedAt:Date.now(), lastDecoratedBy:seed?'character':'user',
+          };
+          layouts.put(layout);
+        }
+        const mapLayout = map ?? (!preset.replaceRoomCatalog && pixelHomeMapLayoutMatchesRooms(previous?.mapLayout,rooms)
+          ? previous?.mapLayout : undefined);
+        layouts.put({charId,roomId:ROOM_METADATA_ID,recordType:'room-metadata',rooms,mapLayout,lastUpdatedAt:Date.now()});
+      } catch (e) { failure=e; tx.abort(); }
+    };
+  });
 }

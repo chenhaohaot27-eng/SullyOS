@@ -477,6 +477,7 @@ const ScheduleApp: React.FC = () => {
                                         <div className={`${theme.text} font-bold text-sm tracking-wide`}>{task.title}</div>
                                         <div className={`text-[10px] ${theme.textSub} mt-1 font-mono uppercase`}>
                                             监督人: {supervisor?.name || 'Unknown'}
+                                            {task.promiseRef && task.deadline && <span> · 约定 {task.deadline.replace('T',' ')}</span>}
                                         </div>
                                     </div>
 

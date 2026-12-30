@@ -1,0 +1,13 @@
+export const FAQ_TARGET_SECTION_KEY = 'sullyos_faq_target_section';
+export const CHANGELOG_2026_04 = 'changelog-2026-04';
+export const CHANGELOG_2026_05 = 'changelog-2026-05';
+export const CHANGELOG_2026_05_10 = 'changelog-2026-05-10';
+export const CHANGELOG_2026_05_17 = 'changelog-2026-05-17';
+export const CHANGELOG_2026_05_27 = 'changelog-2026-05-27';
+export const CHANGELOG_2026_06_05 = 'changelog-2026-06-05';
+export const CHANGELOG_2026_06_14 = 'changelog-2026-06-14';
+export const CHANGELOG_2026_06_21 = 'changelog-2026-06-21';
+export const CHANGELOG_2026_06_26 = 'changelog-2026-06-26';
+export const CHANGELOG_2026_07_10 = 'changelog-2026-07-10';
+export const CHANGELOG_2026_08_03 = 'changelog-2026-08-03';
+export const CHANGELOG_2026_08_10 = 'changelog-2026-08-10';

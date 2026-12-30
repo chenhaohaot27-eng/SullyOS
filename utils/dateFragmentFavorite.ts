@@ -14,7 +14,7 @@
  * 收藏时从缓存取原始 Blob（blob 直取 / objectURL fetch / 远程 URL 合法下载），
  * 取不到 = 「原语音未保存，无法收藏原声」——绝不触发新的 TTS 请求。
  *
- * 一致性：先写音频资产，再写收藏；收藏写失败则回滚孤儿资产；取消收藏时仅在
+ * 一致性：同一事务写入音频和收藏；取消收藏时仅在
  * 无其它收藏引用同一 mediaRef 时才删资产（voice_frag_* 独立成键，天然不误删他人）。
  */
 
@@ -117,12 +117,23 @@ export interface TextFragmentInput {
 }
 
 export function textFragmentId(msgId: number, occurrence: number, selectedText: string): string {
-    return `mfav-${msgId}-${TEXT_FRAGMENT_ID_PART}-${stableHash(`${msgId}|${occurrence}|${selectedText}`)}`;
+    const legacy = `mfav-${msgId}-${TEXT_FRAGMENT_ID_PART}-${stableHash(`${msgId}|${occurrence}|${selectedText}`)}`;
+    // Keep existing IDs for entries that the legacy writer could represent exactly.
+    if (selectedText.length <= 8000 && selectedText.replace(/\s+/g, ' ').trim() === selectedText) return legacy;
+    return legacy + '-' + occurrence + '-' + selectedText.length + '-' + stableHash([...selectedText].reverse().join(''));
 }
 
 export function buildTextFragmentFavorite(input: TextFragmentInput): MessageFavorite {
-    const selected = input.selectedText.replace(/\s+/g, ' ').trim().slice(0, 8000);
+    const selected = input.selectedText;
     const occurrence = Math.max(0, Math.floor(input.occurrence || 0));
+    if (!selected.trim()) throw new Error('请重新选择文字');
+    const source = input.msg.content || '';
+    let start = -1;
+    for (let i = 0; i <= occurrence; i++) {
+        start = source.indexOf(selected, start + 1);
+        if (start < 0) break;
+    }
+    const range = start < 0 ? undefined : { start, end: start + selected.length, version: stableHash(source) };
     return {
         id: textFragmentId(input.msg.id, occurrence, selected),
         sourceMessageId: input.msg.id,
@@ -134,7 +145,7 @@ export function buildTextFragmentFavorite(input: TextFragmentInput): MessageFavo
         contentSnapshot: selected, // 只存选中的文字，绝不退化整条
         favoritedAt: input.now ?? Date.now(),
         originalTimestamp: input.msg.timestamp || Date.now(),
-        metadataSnapshot: { fragment: { kind: 'text', messageId: input.msg.id, occurrence } },
+        metadataSnapshot: { fragment: { kind: 'text', messageId: input.msg.id, occurrence } }, ...(range ? { selectionRange: range } : {}),
     };
 }
 
@@ -163,7 +174,7 @@ export type FavoriteVoiceLineResult =
 
 /**
  * 收藏一句语音原声。音频获取由调用方注入（acquireAudio 返回原始 Blob 或 null）——
- * 本函数不做任何 TTS/合成调用。成功路径：先写资产 → 再写收藏；收藏写失败回滚孤儿资产。
+ * 本函数不做任何 TTS/合成调用。成功路径：资产与收藏一起提交。
  */
 export async function favoriteVoiceLine(
     input: VoiceFragmentInput,
@@ -181,7 +192,7 @@ export async function favoriteVoiceLine(
     const blob = await acquireAudio();
     if (!blob || blob.size === 0) return { ok: false, reason: 'audio_unavailable' };
 
-    await DB.saveAssetRaw(assetRef, { blob });
+
     const favorite: MessageFavorite = {
         id: favoriteId,
         sourceMessageId: input.msg.id,
@@ -190,7 +201,7 @@ export async function favoriteVoiceLine(
         messageRole: input.msg.role,
         messageType: input.msg.type,
         favoriteType: 'voice',
-        contentSnapshot: input.lineText.slice(0, 8000),
+        contentSnapshot: input.lineText,
         mediaRef: assetRef,
         favoritedAt: input.now ?? Date.now(),
         originalTimestamp: input.msg.timestamp || Date.now(),
@@ -201,12 +212,9 @@ export async function favoriteVoiceLine(
         } as Record<string, any>,
     };
     try {
-        await DB.saveMessageFavorite(favorite);
-        return { ok: true, created: true, favorite };
-    } catch (e) {
-        // 一致性回滚：收藏没落库，资产就是孤儿 —— best-effort 删除，不留泄漏
-        try { await DB.deleteAsset(assetRef); } catch { /* ignore */ }
-        console.warn('[FragmentFavorite] 语音片段收藏写入失败（已回滚音频资产）:', e instanceof Error ? e.message : e);
+        const saved = await DB.saveMessageFavorite(favorite, blob);
+        return { ok: true, created: saved === favorite, favorite: saved };
+    } catch {
         return { ok: false, reason: 'save_failed' };
     }
 }
@@ -218,8 +226,6 @@ export async function favoriteVoiceLine(
 export async function cleanupFragmentAssetIfOrphaned(mediaRef: string | undefined): Promise<void> {
     if (!mediaRef || !mediaRef.startsWith(VOICE_FRAG_ASSET_PREFIX)) return;
     const { DB } = await import('./db');
-    const all = await DB.getMessageFavorites().catch(() => [] as MessageFavorite[]);
-    if (all.some(r => r.mediaRef === mediaRef)) return; // 仍有引用，绝不误删
-    try { await DB.deleteAsset(mediaRef); } catch { /* ignore */ }
+    await DB.removeUnreferencedFragment(mediaRef).catch(() => {});
 }
 

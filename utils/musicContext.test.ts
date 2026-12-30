@@ -406,10 +406,11 @@ describe('单次模型调用铁律（源码约束）', () => {
         expect(slice).not.toContain('completeChat');
     });
     it('chatRequestPayload 音乐块：只拉上下文材料，不发生成请求', () => {
-        const slice = payloadSource.slice(
-            payloadSource.indexOf('findPendingSharedSong(input.historyMsgs)'),
-            payloadSource.indexOf('findPendingSharedSong(input.historyMsgs)') + 600,
-        );
+        // 只能从已隔离的本角色私聊历史提取分享，不能直接读取跨角色的原始输入。
+        const start = payloadSource.indexOf('findPendingSharedSong(historyMsgs)');
+        expect(start).toBeGreaterThan(0);
+        expect(payloadSource.slice(0, start)).toContain('const historyMsgs = input.historyMsgs.filter(own)');
+        const slice = payloadSource.slice(start, start + 600);
         expect(slice).toContain('buildSharedSongContextBlock');
         expect(slice).not.toContain('completeChat');
         expect(slice).not.toContain('safeFetchJson(');

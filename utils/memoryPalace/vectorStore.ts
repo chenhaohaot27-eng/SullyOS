@@ -8,7 +8,7 @@ import { withMemoryMutation } from '../memoryMutationGate';
  */
 
 import type { EmbeddingConfig, MemoryNode, MemoryVector, RemoteVectorConfig } from './types';
-import { MemoryNodeDB, MemoryVectorDB, ensureFloat32 } from './db';
+import { commitExtraction, MemoryNodeDB, MemoryVectorDB, ensureFloat32 } from './db';
 import { getEmbeddings, cosineSimilarity } from './embedding';
 import { upsertVector as remoteUpsert } from './supabaseVector';
 
@@ -31,13 +31,28 @@ async function vectorizeAndStoreImpl(
     nodes: MemoryNode[],
     embeddingConfig: EmbeddingConfig,
     remoteVectorConfig?: RemoteVectorConfig,
-    options: { skipDedup?: boolean } = {},
+    options: { skipDedup?: boolean; checkpoint?: import('./db').ExtractionCheckpoint } = {},
 ): Promise<{ stored: number; skipped: number }> {
     if (nodes.length === 0) return { stored: 0, skipped: 0 };
 
     // 1. 批量向量化
     const texts = nodes.map(n => n.content);
     const vectors = await getEmbeddings(texts, embeddingConfig);
+
+    if (options.checkpoint) {
+        const rows = nodes.map((n, i) => ({
+            memoryId: n.id, charId: n.charId, vector: vectors[i], deletionRevision: n.deletionRevision,
+            dimensions: embeddingConfig.dimensions, model: embeddingConfig.model,
+        }));
+        if (rows.some(r => !r.vector?.length || !r.vector.every(Number.isFinite))) throw new Error('向量不完整');
+        nodes.forEach(n => { n.embedded = true; });
+        await commitExtraction(nodes, rows, options.checkpoint.from, options.checkpoint.through, nodes[0].charId, options.checkpoint);
+        if (remoteVectorConfig?.enabled && remoteVectorConfig.initialized) {
+            nodes.forEach((n, i) => void remoteUpsert(remoteVectorConfig, n.id, n.charId, vectors[i], n,
+                embeddingConfig.dimensions, embeddingConfig.model).catch(() => {}));
+        }
+        return { stored: nodes.length, skipped: 0 };
+    }
 
     // 2. 加载已有向量用于去重（EventBox summary / 迁移等场景跳过）
     const charId = nodes[0].charId;
@@ -116,6 +131,12 @@ async function updateStoredMemoryNodeImpl(
     const updated: MemoryNode = { ...existing, ...updates, id: existing.id, charId: existing.charId };
     if (!updated.content.trim()) throw new Error('记忆内容不能为空');
     const contentChanged = updated.content !== existing.content;
+    if (contentChanged) {
+        delete updated.reviewOriginal;
+        // An explicit edit is a player correction, not a confirmation of the old text.
+        updated.confirmed=true;
+        delete updated.evidence;
+    }
 
     if (!contentChanged) {
         await MemoryNodeDB.save(updated);
@@ -168,13 +189,10 @@ export async function checkModelConsistency(
     const existing = await MemoryVectorDB.getAllByCharId(charId);
     if (existing.length === 0) return 'empty';
 
-    // 取第一条有 model 字段的向量做比对（旧数据可能没有 model 字段）
-    const sample = existing.find(v => v.model);
-    if (!sample) return 'match'; // 旧数据无 model 字段，不触发重建，兼容过渡
-
-    return normalizeModelName(sample.model!) === normalizeModelName(currentModel)
-        ? 'match'
-        : 'mismatch';
+    // Inspect every model label so a partially migrated index cannot pass on its first row.
+    return existing.some(v => v.model && normalizeModelName(v.model) !== normalizeModelName(currentModel))
+        ? 'mismatch'
+        : 'match';
 }
 
 /**

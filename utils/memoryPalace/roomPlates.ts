@@ -20,7 +20,7 @@ import { withMemoryMutation } from '../memoryMutationGate';
  */
 
 import type { MemoryNode, PlateRoom, RoomPlate } from './types';
-import { PLATE_ROOMS, PLATE_TITLES } from './types';
+import { PLATE_ROOMS, PLATE_TITLES, PLATE_ENTRY_HARD_MAX_CHARS } from './types';
 import { MemoryNodeDB, RoomPlateDB, loadOrCreatePlate, mutatePlate } from './db';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
@@ -182,8 +182,7 @@ async function consolidatePlates(
     try {
         const { DB } = await import('../db');
         const { ContextBuilder } = await import('../context');
-        const chars = await DB.getAllCharacters();
-        const profile = chars.find(c => c.id === charId);
+        const profile = await DB.getCharacter(charId);
         const up = await DB.getUserProfile();
         if (profile && up) identityContext = ContextBuilder.buildCoreContext(profile, up, false);
     } catch { /* 拿不到就裸跑，prompt 里仍有名字与身份确认段 */ }
@@ -336,18 +335,22 @@ async function tryCloudConsolidation(args: {
 async function updatePlateFromBoxSummaryImpl(
     charId: string,
     room: string,
-    summaryContent: string,
-    llmConfig: LightLLMConfig,
-    charName: string,
-    userName?: string,
+    leaves: MemoryNode[],
 ): Promise<void> {
     if (!isPlateRoom(room)) return;
-    if (!summaryContent?.trim()) return;
-    await consolidatePlates(
-        charId, charName, userName || '用户',
-        [{ room, lines: [summaryContent.trim()] }],
-        llmConfig,
-    );
+    const { stateKind,verifiedNodes }=await import('./evidence');
+    const verified=await verifiedNodes(leaves,charId);
+    const lines=verified.flatMap(node=>node.evidence?.map(r=>r.quote) || [])
+        .filter(text=>text.length<=PLATE_ENTRY_HARD_MAX_CHARS && ['信任','偏好','边界'].includes(stateKind(text)));
+    if (!lines.length) return;
+    const now=Date.now();
+    await mutatePlate(charId,room,fresh=>{
+        const entries=mergeSubmissionsIntoEntries(room,fresh.entries,lines,now);
+        if (!entries) return null;
+        for (const entry of entries.slice(fresh.entries.length)) entry.sourceCount=1;
+        return {...fresh,entries,version:fresh.version+1,updatedAt:now};
+    });
+
 }
 
 // ─── 触发点 2：认知消化 → 四块门牌全量整理 ───────────
@@ -609,10 +612,22 @@ ${sections.join('\n\n')}
 }
 
 /** 加载某角色的全部门牌并格式化（纯 IDB 读，不调 LLM，供 pipeline 每轮注入用） */
-export async function buildRoomPlatesInjection(charId: string, userName?: string): Promise<string> {
+export async function buildRoomPlatesInjection(charId: string, userName?: string,snapshot?:MemoryNode[]): Promise<string> {
     try {
         const plates = await RoomPlateDB.getByCharId(charId);
-        return formatRoomPlatesSection(plates, userName);
+        // Generated plate prose cannot independently establish a shared past.
+        // Confirmed wording is permanent. Other observations need a live quote.
+        const {verifiedNodes,stateKind}=await import('./evidence');
+        // When a snapshot is supplied, retainedState already projects current
+        // values. Do not repeat them, or reintroduce superseded preferences.
+        const candidates=new Set(plates.flatMap(p=>p.entries
+            .filter(e=>!e.confirmed && !(snapshot && stateKind(e.text))).map(e=>e.text)));
+        const nodes=candidates.size ? (snapshot ?? await MemoryNodeDB.getByCharId(charId))
+            .filter(n=>!n.isBoxSummary && n.evidence?.some(r=>candidates.has(r.quote))) : [];
+        const verified=await verifiedNodes(nodes,charId);
+        const live=new Set(verified.flatMap(n=>n.evidence?.map(r=>r.quote) || []));
+        return formatRoomPlatesSection(plates.map(p=>({...p,entries:p.entries.filter(e=>e.confirmed ||
+            (candidates.has(e.text) && live.has(e.text)))})),userName);
     } catch (e: any) {
         console.warn(`🚪 [RoomPlate] 加载门牌失败: ${e?.message || e}`);
         return '';

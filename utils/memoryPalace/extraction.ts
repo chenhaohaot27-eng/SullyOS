@@ -5,11 +5,11 @@
  * 不同重要性对应不同的记忆详细程度。
  */
 
+import { cite, playerSource, quoted } from './evidence';
 import type { Message } from '../../types';
 import type { MemoryNode, MemoryRoom } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
-import { safeParseJsonArray } from './jsonUtils';
 import { formatMessageForPrompt } from '../messageFormat';
 
 function generateId(): string {
@@ -73,9 +73,9 @@ function buildConversationText(messages: Message[], charName: string, userLabel:
     const pad2 = (n: number) => String(n).padStart(2, '0');
     return messages
         .map(m => {
-            const body = formatMessageForPrompt(m, charName, userLabel).slice(0, 600);
+            const body = formatMessageForPrompt(m, charName, userLabel);
             const ts = m.timestamp;
-            if (!ts || ts <= 0) return body;
+            if (!ts || ts <= 0) return `[消息ID:${m.id}] ${body}`;
             const d = new Date(ts);
             const stamp = `[${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}]`;
             return `[消息ID:${m.id}] ${stamp} ${body}`;
@@ -123,9 +123,10 @@ export function parseMemoryNodesFromBuffer(
         return ts;
     };
 
-    return parsed
-        .filter(item => item.content && item.room)
-        .map((item): MemoryNode => {
+    const rows = new Map(messages.map(m=>[m.id,m]));
+    return parsed.filter(item => item.content && item.room).flatMap((item): MemoryNode[] => {
+            const evidence = cite(item, rows, charId);
+            if (!evidence.length) return [];
             const createdAt = resolveCreatedAt(item.date);
             const pinDays = parseInt(item.pinDays, 10);
             // 置顶 deadline 跟着 per-memory createdAt 算，否则"今天感冒 pinDays 5"
@@ -136,10 +137,10 @@ export function parseMemoryNodesFromBuffer(
             // (v, a) 非必需：LLM 没给就不写，下游 getEmotionVA 查表兜底
             const v = typeof item.valence === 'number' ? clampVA(item.valence) : undefined;
             const a = typeof item.arousal === 'number' ? clampVA(item.arousal) : undefined;
-            return {
+            return [{
                 id: generateId(),
-                charId,
-                content: item.content,
+                charId, evidence,
+                content: quoted(evidence),
                 room: (VALID_ROOMS.includes(item.room as MemoryRoom) ? item.room : 'living_room') as MemoryRoom,
                 tags: Array.isArray(item.tags) ? item.tags : [],
                 importance: Math.max(1, Math.min(10, Math.round(item.importance || 5))),
@@ -153,13 +154,8 @@ export function parseMemoryNodesFromBuffer(
                 pinnedUntil,
                 eventBoxId: null,  // 由 pipeline 在 binding 阶段设置
                 origin: 'extraction',
-                sourceMessageIds: Array.isArray(item.sourceMessageIds)
-                    && item.sourceMessageIds.length > 0
-                    && item.sourceMessageIds.every((id: unknown) => typeof id === 'number' && messages.some(m => m.id === id && m.charId === charId))
-                    ? [...new Set<number>(item.sourceMessageIds)] : messages.filter(m => m.charId === charId).map(m => m.id),
-                sourceScope: Array.isArray(item.sourceMessageIds) && item.sourceMessageIds.length > 0
-                    && item.sourceMessageIds.every((id: unknown) => typeof id === 'number' && messages.some(m => m.id === id && m.charId === charId)) ? 'message' : 'batch',
-            };
+                sourceMessageIds: evidence.map(r=>r.id), sourceScope:'message',
+            }];
         });
 }
 
@@ -363,7 +359,7 @@ export async function extractMemoriesFromBuffer(
     relatedMemories?: RelatedMemoryRef[],
     pinnedMemories?: PinnedMemoryRef[],
 ): Promise<BufferExtractionResult> {
-    if (messages.length === 0) return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
+    if (!messages.some(playerSource)) return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
 
     const userLabel = userName || '用户';
     const conversationText = buildConversationText(messages, charName, userLabel);
@@ -403,6 +399,7 @@ ${buildRulesBlock(charName, userLabel)}${relatedToRule}${unpinRule}
   {
     "content": "我视角的记忆...",
     "sourceMessageIds": [],
+    "quote": "玩家原话中的完整依据",
     "room": "living_room",
     "importance": 5,
     "mood": "neutral",
@@ -414,7 +411,7 @@ ${buildRulesBlock(charName, userLabel)}${relatedToRule}${unpinRule}
   }
 ]
 
-sourceMessageIds 必填，只列实际支撑该条记忆的消息ID（行首提供），禁止编造或复制整批ID。每条记忆只表达一个事实。
+quote 必须逐字引用玩家实际陈述，保留否定、时态与改期。角色自述、猜测、梦、假设和回忆性提问不构成共同历史。重复寒暄不记，但保留其中的新约定、纠正、状态与关系转折。sourceMessageIds 必填，只列实际支撑该条记忆的消息ID（行首提供），禁止编造或复制整批ID。每条记忆只表达一个事实。
 date 必填，按该记忆实际发生当天填（参考消息行首的时间戳）。
 pinDays 仅在需要置顶时才写，大多数记忆不需要。
 如果对话过于琐碎无值得记忆的内容，返回空数组 []。`;
@@ -441,15 +438,26 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
                     stream: false,
                 }),
             },
-            2, 180_000, { appName: '记忆宫殿', purpose: '记忆提取' }
+            2, 180_000, { appName: '记忆宫殿', purpose: '记忆提取',interactionId:llmConfig.interactionId }
         );
 
-        const reply = data.choices?.[0]?.message?.content || '';
-        const parsed = safeParseJsonArray(reply);
-
-        if (parsed.length === 0 && reply.trim().length > 0) {
-            console.warn(`🏰 [Extraction] LLM 返回了内容但 JSON 解析为空数组，可能格式异常。原始回复前200字: ${reply.slice(0, 200)}`);
+        // 这里的空数组会推进整理进度。禁止从截断的返回里抢救部分记录或把错误折算成 []。
+        const choice = data.choices?.[0];
+        const reply = choice?.message?.content;
+        if (typeof reply !== 'string' || choice.message.refusal ||
+            (choice.finish_reason != null && choice.finish_reason !== 'stop')) {
+            throw new Error('未完整返回');
         }
+        const fenced = reply.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+        const parsed: any[] = JSON.parse(fenced ? fenced[1] : reply);
+        if (!Array.isArray(parsed) || !parsed.every(item => {
+            if (typeof item?.content === 'string' && item.content.trim() &&
+                typeof item.room === 'string' && item.room.trim()) return true;
+            if (typeof item?.unpin === 'string' && /^P\d+$/i.test(item.unpin))
+                return !!pinnedMemories?.[Number(item.unpin.slice(1))];
+            return typeof item?.correct === 'string' && /^O\d+$/i.test(item.correct) &&
+                !!relatedMemories?.[Number(item.correct.slice(1))] && typeof item.note === 'string' && !!item.note.trim();
+        })) throw new Error('无效的提取结果');
 
         console.log(`🏰 [Extraction] 缓冲区提取完成：从 ${messages.length} 条消息中提取 ${parsed.length} 条记忆`);
 
@@ -461,16 +469,20 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
         const fmt = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
         const batchLabel = fmt(d1) === fmt(d2) ? fmt(d1) : `${fmt(d1)}-${fmt(d2)}`;
 
-        const memories = parseMemoryNodesFromBuffer(parsed, charId, messages, batchLabel);
+        const rows = new Map(messages.map(m=>[m.id,m]));
+        if (parsed.some(item=>item.content && (!Array.isArray(item.sourceMessageIds) || !item.sourceMessageIds.length ||
+            item.sourceMessageIds.some((id:number)=>!rows.has(id))))) throw Error('缺少有效的原文引用，保留当前进度');
+        const supported = parsed.filter(item => item.content && item.room && cite(item,rows,charId).length);
+        const memories = parseMemoryNodesFromBuffer(supported, charId, messages, batchLabel);
 
         // 解析跨时间关联（→ EventBox 绑定信号）+ eventName/eventTags 提示
         const { crossTimeLinks, eventBoxHints } = parseRelatedToAndHints(
-            parsed, memories, hasRelated ? relatedMemories! : [],
+            supported, memories, hasRelated ? relatedMemories! : [],
         );
 
         // 解析便利贴摘除指令：{ "unpin": "P0" } → 真实 ID
         const unpinIds: string[] = [];
-        if (hasPinned) {
+        if (hasPinned && memories.length) {
             for (const item of parsed) {
                 if (item.unpin && typeof item.unpin === 'string') {
                     const idx = parseInt(item.unpin.replace(/^P/i, ''), 10);
@@ -490,7 +502,7 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
         if (hasRelated) {
             for (const item of parsed) {
                 if (!item || typeof item.correct !== 'string') continue;
-                const note = typeof item.note === 'string' ? item.note.trim() : '';
+                const note = quoted(cite(item, rows, charId));
                 if (!note) continue;
                 const idx = parseInt(item.correct.replace(/^O/i, ''), 10);
                 if (idx >= 0 && idx < relatedMemories!.length) {
@@ -504,8 +516,8 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
 
         return { memories, crossTimeLinks, eventBoxHints, unpinIds, corrections };
 
-    } catch (err: any) {
-        console.error(`❌ [Extraction] 缓冲区提取失败 (${messages.length} 条消息):`, err.message);
-        return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
+    } catch {
+        // 网络异常和解析异常可能含正文，给调用方统一的可重试失败信号。
+        throw new Error('记忆提取未完成，已保留原文供重试');
     }
 }

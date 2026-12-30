@@ -399,7 +399,7 @@ export const ChatPrompts = {
         // （之前是把所有群消息混合后切前 200 条，活跃群会吃光配额，安静群完全不出现）
         const groupContextPromise: Promise<string> = (async () => {
             try {
-                const memberGroups = groups.filter(g => g.members.includes(char.id));
+                const memberGroups = groups.filter(g => g.members.includes(char.id) && g.privateContextCap !== 0);
                 if (memberGroups.length === 0) return '';
                 const perGroup = await Promise.all(
                     memberGroups.map(g => DB.getGroupMessages(g.id).then(msgs => ({
@@ -407,7 +407,7 @@ export const ChatPrompts = {
                         cap: g.privateContextCap ?? 80,
                         // 已经进入公共话题盒的旧原文不再重复塞进私聊背景；成盒时送达的
                         // group_topic_card 会沿私聊自身的历史/归档链继续被角色感知。
-                        msgs: msgs.filter(m => canReadGroup(m, char.id) && m.id > (g.archivedThroughMessageId || 0)),
+                        msgs: msgs.filter(m => m.timestamp <= Date.now() && canReadGroup(m, char.id) && m.id > (g.archivedThroughMessageId || 0)),
                     })))
                 );
                 const allGroupMsgs: (Message & { groupName: string })[] = [];

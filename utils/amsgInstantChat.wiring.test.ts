@@ -230,9 +230,10 @@ describe('useChatAI 的分流接缝', () => {
     expect(branchSrc()).toContain('return;');
   });
 
-  it('失败时留下能看见的痕迹（系统消息 + 弹错），不是静默吞掉', () => {
-    expect(branchSrc()).toContain("role: 'system'");
-    expect(branchSrc()).toMatch(/showError\(/);
+  it('失败时原处提示一次，不写入上游正文或再弹一个对话框', () => {
+    expect(branchSrc()).toContain("setReplyIssue(char.id, classifyReplyError(reason, 'CLOUD'), short)");
+    expect(branchSrc()).not.toMatch(/showError\(|addToast\(reason|DB\.saveMessage\(/);
+    expect(read('../apps/Chat.tsx')).toContain('replyIssue.message');
   });
 
   it('受理成功那一轮不再打脏重传 fire_pack', () => {

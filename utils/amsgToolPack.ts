@@ -109,7 +109,7 @@ export const buildToolPack = (char: CharacterProfile): AmsgToolPack => ({
   xhsEnabled: !!char.xhsEnabled,
   activeMemoryMonths: char.activeMemoryMonths || [],
   // id 等工具用不到的字段不上云；runRecall 只读 date / mood / summary。
-  memories: (char.memories || []).map((mem) => ({
+  memories: (char.memories || []).filter(mem=>mem.mood!=='palace').map((mem) => ({
     date: mem.date,
     summary: mem.summary,
     ...(mem.mood ? { mood: mem.mood } : {}),

@@ -1,4 +1,4 @@
-import { plainChat, NORMAL_CHAT_STYLE } from './individualMemory';
+import { allowCallAndPushState, plainChat, NORMAL_CHAT_STYLE } from './individualMemory';
 import { ReiClient } from '@rei-standard/amsg-client';
 import {
   ActiveMsg2CharacterConfig,
@@ -577,14 +577,16 @@ const formatHistoryLine =(role: string, content: any, char: CharacterProfile, us
   return `【${speaker}】\n${text.trim()}`;
 };
 
-const buildTimeGapHint = async (charId: string) => {
+import { configuredWindow, fitRequest, requestLimits } from './requestBudget';
+
+const buildTimeGapHint = async (charId: string, since=0) => {
   const recentMessages = await DB.getRecentMessagesByCharId(charId, 200);
   return {
     // 时间差在渲染时刻才算（formatTimeSinceUser），这里只取原始时间戳——
     // 满血链路会把它放进 fire_pack，worker 到点用「fire 时刻」重算，不吃排程时的陈旧值。
     // 「真实用户消息」判定与防穿帮闸共用同一叶子 helper（见 amsg2ExpireGuard）。
     lastUserMessageAt: getLastRealUserMessageAt(recentMessages),
-    recentMessages,
+    recentMessages: since ? recentMessages.filter(m=>m.id>=since) : recentMessages,
   };
 };
 
@@ -639,10 +641,12 @@ export const buildFirePack = async (
   },
 ): Promise<AmsgFirePack> => {
   const freshForDeletion = await DB.getCharacter(char.id);
-  if (freshForDeletion) char = { ...char, memories: freshForDeletion.memories };
+  // A background template must never inherit a previous foreground recall.
+  char = { ...char, ...(freshForDeletion ? { memories: freshForDeletion.memories } : {}),
+    memoryPalaceInjection: '', roomPlatesInjection: '' };
   const templateStub = opts?.templateStub === true;
   const [{ recentMessages, lastUserMessageAt }, library, schedule] = await Promise.all([
-    buildTimeGapHint(char.id),
+    buildTimeGapHint(char.id,(char.contextRangePolicyVersion || 0)>=1 ? char.contextUserStartMessageId : char.hideBeforeMessageId),
     // 表情库只喂系统提示词/近史渲染：占位模板路径整库都不用读（表情记录带图片数据，
     // 全表 getAll 不便宜）。
     templateStub
@@ -702,6 +706,12 @@ export const buildFirePack = async (
     library.categories,
     char.id,
   );
+  if (allowCallAndPushState && !templateStub && char.memoryPalaceEnabled) {
+    const { MemoryNodeDB }=await import('./memoryPalace/db');
+    const { retainedState }=await import('./memoryPalace/evidence');
+    char.roomPlatesInjection=await retainedState(char.id,await MemoryNodeDB.getByCharId(char.id),
+      recentMessages,char.contextUserStartMessageId);
+  }
   const systemPrompt = templateStub ? '' : await ChatPrompts.buildSystemPrompt(
     char,
     userProfile,
@@ -717,7 +727,8 @@ export const buildFirePack = async (
     // 模板是现在打好、到点才渲染的，凡是「打包这一刻」的状态都不烤进去。
     // 具体拿掉哪些块、到点由谁补，见 ChatPrompts.PromptBuildOptions 上的表。
     { forFirePack: true },
-  ) + NORMAL_CHAT_STYLE;
+  ) + NORMAL_CHAT_STYLE + (allowCallAndPushState ? await import('./livingWorld/knowledge')
+      .then(m=>m.knownContext(char.id,recentMessages,undefined,900,char.contextUserStartMessageId)) : '');
   const recentTranscript = templateStub ? '' : ChatPrompts.buildMessageHistory(
     recentMessages.filter(plainChat),
     Math.min(char.contextLimit || 120, 120),
@@ -786,7 +797,17 @@ export const buildFirePack = async (
     `（开口前回到你自己：这条得是 ${char.name} 会发的那一条——语气、用词、节奏都只属于你。哪怕只是随口一句，也要是你。）`,
   ].join('\n');
 
+  let contextWindow:number | undefined;
+  if (!templateStub) {
+    try {
+      const active=char.activeMsg2Config;
+      const setting=active?.useSecondaryApi && active.secondaryApi?.baseUrl
+        ? active.secondaryApi : JSON.parse(localStorage.getItem('os_api_config') || '{}');
+      contextWindow=configuredWindow(setting.baseUrl,setting.model);
+    } catch { /* The worker also checks the fully rendered request. */ }
+  }
   return {
+    ...(contextWindow ? {contextWindow} : {}),
     // 版本号只有 amsgFirePack 那一份说了算：写死数字的话，升版时 worker 侧的 parseFirePack
     // 已经在按新号校验，而这里还发着旧号，表现是每条任务到点都硬失败。
     v: FIRE_PACK_VERSION,
@@ -926,13 +947,17 @@ export const toFirePackChatMessages = (
   // 最新那条用户消息 = 用户刚发出去、正在等回复的这一条。它的图片是这一轮的题面。
   let protectedIdx = -1;
   for (let i = result.length - 1; i >= 0; i -= 1) {
-    if (result[i].role === 'user') { protectedIdx = i; break; }
+    if (result[i].role === 'user') {
+      protectedIdx = i;
+      while (protectedIdx>0 && result[protectedIdx-1].role==='user') protectedIdx--;
+      break;
+    }
   }
 
   // 从最老的开始丢：越老的图片对这一轮越不重要，而正文那句「用户发来一张图片」还在，
   // 模型至少知道当时发生过这件事。
   for (let i = 0; i < result.length && totalBytes > CHAT_CONTENT_BUDGET_BYTES; i += 1) {
-    if (i === protectedIdx || !hasNonTextPart(result[i].content)) continue;
+    if ((protectedIdx>=0 && i>=protectedIdx) || result[i].role==='system' || !hasNonTextPart(result[i].content)) continue;
     const bytesBefore = entryBytes(result[i]);
     result[i] = { role: result[i].role, content: flattenContentPartsToText(result[i].content as unknown[]) };
     totalBytes -= bytesBefore - entryBytes(result[i]);
@@ -2221,6 +2246,10 @@ export const ActiveMsgClient = {
       payload.userMessage = userMessage;
     } else {
       const activeApi = resolveApiConfig(char, config, apiConfig);
+      if (firePack) {
+        firePack.contextWindow=configuredWindow(activeApi.baseUrl,activeApi.model);
+        fitRequest({model:activeApi.model,messages:[{role:'user',content:firePack.template}]},requestLimits(activeApi.baseUrl,activeApi.model));
+      }
       // 「本次任务」指令随任务 metadata 走，worker 到点拿它填 fire_pack 的指令槽。
       payload.metadata.amsgTaskInstruction = buildTaskInstruction(task.mode, task.promptHint);
       // 服务端要求「completePrompt 或 messages」二选一，且 messages 必须非空、
@@ -2567,9 +2596,13 @@ export const ActiveMsgClient = {
     // 构建与上传。2.0 开着 / 还挂着任务（含取消失败的幽灵行）就老老实实带真模板。
     const templateStub = !isAmsg2EnabledForChar(char)
       && (char.activeMsg2Config?.tasks?.length ?? 0) === 0;
+    const limits=requestLimits(api.baseUrl,api.model);
+    const packed=toFirePackChatMessages(chatMessages);
+    const fitted=fitRequest({...params.extraBody,model:api.model,messages:packed},limits);
     const firePack: AmsgFirePack = {
       ...(await buildFirePack(char, userProfile, groups, realtimeConfig, undefined, { templateStub })),
-      chat: { messages: toFirePackChatMessages(chatMessages), builtAt: now },
+      chat: { messages: fitted.body.messages, builtAt: now,
+        contextWindow:limits.context,outputReserve:fitted.reserve },
     };
 
     const clientTaskId = crypto.randomUUID();

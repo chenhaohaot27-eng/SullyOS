@@ -17,12 +17,15 @@ describe('CallApp 统一走 completeChat 协议分发', () => {
     it('不再直接调用 safeFetchJson，也不再手拼 /chat/completions URL', () => {
         expect(callApp).not.toContain('safeFetchJson(');
         expect(callApp).not.toMatch(/`\$\{baseUrl\}\/chat\/completions`/);
-        expect(callApp).toMatch(/import \{ completeChat \} from '\.\.\/utils\/chatCompletionClient';/);
+        expect(callApp).toMatch(/import \{ completeCharacterChat \} from '\.\.\/utils\/chatCompletionClient';/);
     });
 
     it('三处模型请求（主通话回复 + 视频表演人格 + 视频动作排练）都经 completeChat', () => {
         // 主通话回复 + 两处副请求 = 至少 3 个调用点
-        expect((callApp.match(/completeChat\(/g) || []).length).toBeGreaterThanOrEqual(3);
+        expect(callApp.match(/completeCharacterChat\(/g)).toHaveLength(3);
+        const client=read('./chatCompletionClient.ts');
+        expect(client.slice(client.indexOf('export async function completeCharacterChat'))).toContain('await completeChat(apiConfig,');
+        expect(callApp).toContain('await prepareCallContext(selectedChar,input,userName,interactionId)');
         expect(callApp).toContain("'语音通话'");
         expect(callApp).toContain("'视频通话·用户快照'");
         expect(callApp).toContain("'视频通话·快照降级为文字'");

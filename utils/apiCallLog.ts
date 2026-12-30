@@ -23,6 +23,8 @@ import { capturePeek, formatPeekReport, type PeekReport } from './peekDiagnostic
 import { normalizeGeminiUsage } from './geminiUsage';
 
 export interface ApiCallMeta {
+    /** Local correlation only. Never sent as a model parameter. */
+    interactionId?:string;
     /** AppID 字符串，如 'chat' / 'lifesim'，可空 */
     appId?: string;
     /** App 显示名，如 '消息' / '记忆宫殿'，列表里直接展示这个 */
@@ -323,6 +325,27 @@ function resolvePresetName(baseUrl: string, model: string): string {
  * 在 safeFetchJson 里对 `/chat/completions` 的成功与失败都会调用。
  */
 /** 从 OpenAI 兼容响应里抠 usage（各家代理大多遵循这个字段）。 */
+// Count transport attempts once, even when both the fetch hook and parser
+// recorded the same request. Missing provider usage is not a zero-cost call.
+export function summarizeUsage(entries:readonly ApiCallLogEntry[]) {
+    const calls=new Map<string,ApiCallLogEntry>();
+    for (const e of entries) {
+        const prior=calls.get(e.id);
+        if (!prior || e.totalTokens!=null || (prior.totalTokens==null && e.promptTokens!=null)) calls.set(e.id,e);
+    }
+    let input=0,output=0,total=0,unknown=0,failed=0;
+    for (const e of calls.values()) {
+        input+=e.promptTokens ?? 0;
+        output+=e.completionTokens ?? 0;
+        if (e.totalTokens!=null) total+=e.totalTokens;
+        else if (e.promptTokens!=null && e.completionTokens!=null) total+=e.promptTokens+e.completionTokens;
+        else unknown++;
+        if (e.ok===false) failed++;
+        if (e.tokensPartial && e.totalTokens!=null) unknown++;
+    }
+    return {calls:calls.size,input,output,total,unknown,failed};
+}
+
 export function extractApiTokenUsage(response: unknown): { prompt?: number; completion?: number; total?: number } {
     const root = response as any;
     const usage = root?.usage || root?.usage_metadata || root?.usageMetadata;
@@ -1086,11 +1109,12 @@ export function recordApiCall(input: {
             id: input.requestId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: Date.now(),
             presetName: resolvePresetName(baseUrl, model),
-            baseUrl,
+            baseUrl: baseUrl.split(/[?#]/)[0].replace(/(https?:\/\/)[^/]*@/, '$1'),
             model,
             backendModel,
             status: input.status,
-            ...(input.errorDetail ? { errorDetail: input.errorDetail } : {}),
+            ...(input.errorDetail ? { errorDetail: /^(?:code: (?:INVALID_ARGUMENT|INVALID_REQUEST|UNAUTHENTICATED|PERMISSION_DENIED|RESOURCE_EXHAUSTED) · )?message: 已隐藏敏感内容$/.test(input.errorDetail)
+                ? input.errorDetail : input.replyValidation === 'failed' ? '正文校验失败' : '请求异常' } : {}),
             ok: input.ok,
             replyValidation: input.replyValidation,
             finishReason: completionOutcome(input.response).reason ?? undefined,
@@ -1104,7 +1128,7 @@ export function recordApiCall(input: {
             appName: meta.appName,
             charId: meta.charId,
             charName: meta.charName,
-            purpose: meta.purpose,
+            purpose: meta.purpose, interactionId:meta.interactionId,
         };
         // 动态 import 避开 safeApi ↔ db 的潜在加载顺序问题；写库失败静默吞掉。
         import('./db')

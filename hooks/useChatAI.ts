@@ -1,3 +1,5 @@
+import { localRoutes } from '../utils/candidateRoute';
+import { beginTurn, closeTurn, received, failedTurn, lookupTurn, persistTurnMessage, verifyTurn, type Turn } from '../utils/replyJournal';
 
 import { useState, useRef, useEffect, MutableRefObject } from 'react';
 import { CharacterProfile, UserProfile, Message, Emoji, EmojiCategory, GroupProfile, RealtimeConfig, CharacterBuff, Amsg2ExpiredNoticeRecord, ChatApiFormat } from '../types';
@@ -375,7 +377,7 @@ export async function evaluateEmotionBackground(
     userProfile: UserProfile,
     mainSystemPrompt: string,
     apiMessages: Array<{ role: string; content: any }>,
-    api: { baseUrl: string; apiKey: string; model: string; stream?: boolean }
+    api: { baseUrl: string; apiKey: string; model: string; stream?: boolean },interactionId?:string
 ): Promise<string | null> {
     // 全局横幅「xx 正在感受…」（ChatBroadcast）。这里是所有本地评估路径的汇聚点
     // （主链路 fire & forget / post-push 补跑 / OSContext 主动消息），在函数级
@@ -399,7 +401,7 @@ export async function evaluateEmotionBackground(
             // injection+innerState 很长, 会被截断成半截 JSON → buff 静默丢失.
             max_tokens: 8000,
         };
-        const evalMeta = { appName: '消息', charId: charData.id, charName: charData.name, purpose: '情绪评估' };
+        const evalMeta = { appName: '消息', charId: charData.id, charName: charData.name, purpose: '情绪评估',interactionId };
         let data: any;
         try {
             data = await safeFetchJson(`${baseUrl}/chat/completions`, {
@@ -415,12 +417,9 @@ export async function evaluateEmotionBackground(
                 })
             }, 2, 0, evalMeta);
         } catch (e: any) {
-            if (!api.stream) throw e;
-            // 流式自愈: 个别中转/模型对 stream / stream_options 直接 4xx。主聊天的透明流式
-            // 升级层有「用升级前原 body 重发」的回退 (OSContext), 但评估请求自带 stream:true
-            // 不经过升级层, 没有这层兜底 —— 这里补上同等待遇: 非流式重发一次, 行为退回
-            // 「评估跟随流式开关」(32c7be7) 之前。评估失败过去被静默吞掉, 用户只看到
-            // 情绪徽章闪一下就灭、情绪永不更新 (真实反馈), 这类形状问题必须能自愈。
+            // Only retry a positively identified rejection of the streaming format.
+            if (!api.stream || !/\b(?:400|422)\b/.test(String(e?.status || e?.message)) ||
+                !/stream/i.test(String(e?.message))) throw e;
             console.warn('🎭 [Emotion] streamed eval failed, retrying non-stream:', e?.message);
             data = await safeFetchJson(`${baseUrl}/chat/completions`, {
                 method: 'POST',
@@ -624,6 +623,7 @@ export const useChatAI = ({
                 const luckinMiniOpen = !!luckinMiniSnap?.open;
                 const payload = await buildChatRequestPayload({
                     char: evalChar,
+                    pushDelivery: true,
                     userProfile: deps.userProfile,
                     groups: deps.groups,
                     emojis: deps.emojis,
@@ -747,12 +747,15 @@ export const useChatAI = ({
             temperature?: number;
         },
         onInstantPosted?: () => void,
-        opts?: { skipEmotionInjection?: boolean; shortHistory?: boolean },
+        opts?: { skipEmotionInjection?: boolean; shortHistory?: boolean; replacing?: Turn['replacing'] },
     ) => {
         // 早退路径也要熄「发送准备中」灯: caller (Chat.tsx) 是先 setInstantSendingActive(true)
         // 再调 triggerAI 的, 这里 return 掉而不通知的话指示灯会永远亮着。
         if (isTyping || !char) { onInstantPosted?.(); return; }
-        const effectiveApi = overrideApiConfig || apiConfig;
+        const route = localRoutes.resolve('chat', apiConfig);
+        let effectiveApi = overrideApiConfig || apiConfig;
+        let turn: Turn | undefined;
+        const interactionId=crypto.randomUUID();
         if (!effectiveApi.baseUrl) { alert("请先在设置中配置 API URL"); onInstantPosted?.(); return; }
 
         // 重 roll（回溯重生）时不带入上一轮的情绪余波：清掉 buff 注入（buffInjection/activeBuffs）和
@@ -836,8 +839,14 @@ export const useChatAI = ({
             if (!short && contextRange?.userBreakpointExpired && updateCharacter) {
                 updateCharacter(char.id, { contextUserStartMessageId: undefined });
             }
-            const fullHistory = contextRange?.messages || null;
-            const contextMsgs = (fullHistory || currentMsgs).filter(m => !isReplyDiagnostic(m));
+            const omit = new Set(opts?.replacing?.map(row => row.id));
+            const fullHistory = contextRange?.messages.filter(m => !omit.has(m.id)) || null;
+            const prior = await lookupTurn(char.id, 'chat');
+            if (prior?.state === 'pending' || prior?.state === 'received') {
+                setReplyIssue(char.id, prior.state === 'pending' ? 'PENDING' : 'SAVE', short);
+                return;
+            }
+            const contextMsgs = (fullHistory || currentMsgs).filter(m => m.charId === char.id && !m.groupId && !isReplyDiagnostic(m));
             if (short) {
                 const lastTurn = [...contextMsgs].reverse().find(m =>
                     (m.role === 'user' || m.role === 'assistant') && m.metadata?.source !== 'date'
@@ -893,6 +902,12 @@ export const useChatAI = ({
             const instantChatReadiness = await resolveInstantChatReadiness(char);
             const instantChatOn = instantChatReadiness.ready;
             const instantChatRoute = instantChatOn && !instantChatVeto && !instantPushConfigured;
+            if (opts?.replacing?.length && (instantChatRoute || instantPushConfigured)) {
+                // These protocols cannot conditionally replace an existing local batch.
+                setReplyIssue(char.id, 'REMOTE_EDIT', short);
+                return;
+            }
+
             // 「即时对话开着、这一轮却没上云」的所有情形都在这一处留痕，三种原因去向不同：
             //   · 点单流程否决：瑞幸/麦当劳是客户端交互式循环（选城市、确认单），云端接不了
             //     手，这一轮留在本地跑是对的；
@@ -955,10 +970,7 @@ export const useChatAI = ({
                     // （熄 isTyping / 熄「发送准备中」灯 / 停 KeepAlive），和那条失败路径同一段。
                     const reason = '即时对话暂时出了点问题：本地配置这一刻读不出来（可能是存储正忙）。这条没有发出去，稍等几秒重新发一次就好。';
                     console.warn('[AmsgInstantChat] 全局配置读不出来，开没开都不知道：这一轮明确报错等重发，不悄悄退回本地生成');
-                    await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[${reason}]` });
-                    setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
-                    if (showError) showError('即时对话发送失败', reason);
-                    else addToast(reason, 'error');
+                    setReplyIssue(char.id, classifyReplyError(reason, 'CLOUD'), short);
                     return;
                 }
                 console.warn('[AmsgInstantChat] 全局配置读不出来（开没开都不知道），但这一轮本就不走即时对话，照原路继续');
@@ -973,6 +985,7 @@ export const useChatAI = ({
             });
 
             const payload = await stageT('payload', buildChatRequestPayload({
+                interactionId,
                 char: charForGen, userProfile, groups, emojis, categories,
                 historyMsgs: contextMsgs,
                 recentMsgsHint: short ? contextMsgs : currentMsgs.filter(m => !isReplyDiagnostic(m)),
@@ -1023,10 +1036,20 @@ export const useChatAI = ({
                 luckinMiniSnap: luckinMiniOpen ? luckinMiniSnap : undefined,
                 luckinChat: luckinChatOn ? luckinChatRef?.current : undefined,
                 timelyByWorker: instantChatRoute,
+                pushDelivery: instantPushConfigured || instantChatRoute,
                 continuitySnapshot,
             }));
             const systemPrompt = payload.systemPrompt;
             const cleanedApiMessages = payload.cleanedApiMessages;
+            const amsg2ToolsInjected = isAmsg2EnabledForChar(char) && await isAmsg2GlobalReady();
+            // Only text-only local turns can use a short-chat receipt. Never forward
+            // candidate credentials to a Worker, a vision service or an untested tool.
+            if (!overrideApiConfig && !instantChatRoute && !instantPushConfigured && !instantChatVeto &&
+                !amsg2ToolsInjected && !payload.flags.mcdActive && !payload.flags.luckinActive &&
+                !payload.flags.luckinChatActive && !payload.flags.mcpChatActive &&
+                !payload.fullMessages.some(m => Array.isArray(m.content) && m.content.some((p: any) => p.type === 'image_url'))) {
+                effectiveApi = route.config;
+            }
             const fullMessages = tokenmarketTurns(effectiveApi, payload.fullMessages);
             const promptBuildSkipped = payload.flags.promptBuildSkipped;
             if (payload.flags.mcdActive) {
@@ -1072,7 +1095,7 @@ export const useChatAI = ({
             // 上云模式不受影响：worker 那边自己安排评估的时机。
             const fireLocalEmotionEval = (emotionEvalEnabled && !cloudGenRoute && emotionApi) ? () => {
                 setEmotionStatus('evaluating');
-                evaluateEmotionBackground(charForGen, userProfile, systemPrompt, cleanedApiMessages, emotionApi)
+                evaluateEmotionBackground(charForGen, userProfile, systemPrompt, cleanedApiMessages, emotionApi,interactionId)
                     .then((innerState) => {
                         if (innerState) setEvolvedNarrative(innerState);
                     })
@@ -1214,7 +1237,6 @@ export const useChatAI = ({
             // 主动消息 2.0 的工具本轮会不会注入：thinking 门要先知道这件事（工具在下面才真正
             // 拼进 tools，但参数取舍必须现在就定）。角色级开关关掉的不注入——否则被用户显式
             // 关掉的功能会被角色一次工具调用重新打开。
-            const amsg2ToolsInjected = isAmsg2EnabledForChar(char) && await isAmsg2GlobalReady();
             if (shouldSendThinkingParams({
                 chatCompletionsBaseUrl: openAiCompatible ? effectiveApi.baseUrl : undefined,
                 thinkingActive: !!payload.flags.thinkingActive,
@@ -1370,19 +1392,7 @@ export const useChatAI = ({
                     // 'cancelled' = pagehide / signal abort, caller 自己取消的, 不弹错。
                     const errMsg = instantResult.error || '未知错误';
                     setReplyIssue(char.id, classifyReplyError(errMsg, 'CLOUD'), short);
-                    if (showError && instantResult.diagnostics) {
-                        showError(
-                            'Instant Push 发送失败',
-                            formatDiagnostics(instantResult.diagnostics, {
-                                outcome: instantResult.outcome,
-                                reason: errMsg,
-                            }),
-                        );
-                    } else if (showError) {
-                        showError('Instant Push 发送失败', `outcome: ${instantResult.outcome}\nreason: ${errMsg}`);
-                    } else {
-                        addToast(`Instant Push: ${errMsg}`, 'error');
-                    }
+                    // The inline issue already owns this failure. Do not echo the provider body.
                 }
                 // 发送失败/取消 → worker 不会跑情绪评估，那个正常的熄灭信号永不到达，当场自己熄。
                 if (!instantResult.ok && cloudEmotionEval) extinguishCloudEmotionBadge();
@@ -1465,10 +1475,6 @@ export const useChatAI = ({
                     // **绝不静默退回本地生成** —— 静默分流那种查无可查的坑踩过一次就够了。
                     const reason = instantChatResult.error || '未知错误';
                     setReplyIssue(char.id, classifyReplyError(reason, 'CLOUD'), short);
-                    await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[${reason}]` });
-                    setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
-                    if (showError) showError('即时对话发送失败', reason);
-                    else addToast(reason, 'error');
                     // 没发出去 → 云端不会跑评估，那个正常的熄灭信号永不到达。当场自己熄，
                     // 否则「情绪更新中」要一直亮到 11 分钟后安全网到点。
                     if (cloudEmotionEval) extinguishCloudEmotionBadge();
@@ -1537,14 +1543,21 @@ export const useChatAI = ({
 
             stage = 'REQUEST';
             let data: any;
+            if (opts?.replacing?.length || localStorage.getItem('lemuria_reply_guard') !== 'off') {
+                const baseline = currentMsgs.reduce((id, m) => !m.groupId && m.charId === char.id &&
+                    !['date','call','story_theater_memory'].includes(m.metadata?.source) ? Math.max(id, m.id) : id, 0);
+                turn = await beginTurn(char.id, 'chat', opts?.replacing?.[0]?.id ?? baseline, 'private',
+                    overrideApiConfig ? 'override' : effectiveApi === route.config ? route.version : 'default', opts?.replacing);
+            }
             try {
                 data = await requestWithTokenmarketSignatureRecovery(
                     mainCompletionConfig,
                     { ...baseReqBody, messages: withAmsg2TaskContext(baseReqBody.messages) },
                     body => completeCharacterChat(mainCompletionConfig, body, {
-                        maxRetries: 2,
+                        requestId: turn?.request,
+                        maxRetries: 0,
                         timeoutMs: isTokenmarketChat(mainCompletionConfig) ? 300_000 : undefined,
-                        meta: { appName: '消息', charId: char.id, charName: char.name, purpose: '聊天回复' },
+                        meta: { appName: '消息', charId: char.id, charName: char.name, purpose: '聊天回复',interactionId },
                         streamHooks,
                     }),
                     () => document.visibilityState === 'visible' && charRef.current?.id === char.id
@@ -1604,6 +1617,10 @@ export const useChatAI = ({
             console.log(`⏱ [API call] ${Math.round(performance.now() - apiT0)}ms`);
             updateTokenUsage(data, historyMsgCount, 'initial');
 
+            if (turn && data.choices?.[0]?.message?.tool_calls?.length) await verifyTurn(turn);
+            const persistLocalMessage: typeof DB.saveMessage = msg =>
+                turn ? persistTurnMessage(turn, msg) : DB.saveMessage(msg);
+
             // MCP 多阶段展示：工具前的角色文字先落库，最终工具结果回复仍走统一后处理。
             const displayedMcpLeadIns = new Set<string>();
             const persistMcpLeadIn = async (raw: string, fakedCalls: FakedMcpCall[] = []): Promise<void> => {
@@ -1616,7 +1633,7 @@ export const useChatAI = ({
                 for (const chunk of chunks) {
                     const cleanChunk = ChatParser.sanitize(chunk, { keepCitations: true }).trim();
                     if (!cleanChunk) continue;
-                    await DB.saveMessage({
+                    await persistLocalMessage({
                         charId: char.id,
                         role: 'assistant',
                         type: 'text',
@@ -1688,7 +1705,7 @@ export const useChatAI = ({
                                 continue;
                             }
                             try {
-                                await DB.saveMessage({
+                                await persistLocalMessage({
                                     charId: char.id,
                                     role: 'assistant',
                                     type: 'mcd_card',
@@ -1785,7 +1802,7 @@ export const useChatAI = ({
                                 continue;
                             }
                             try {
-                                await DB.saveMessage({
+                                await persistLocalMessage({
                                     charId: char.id,
                                     role: 'assistant',
                                     type: 'luckin_card',
@@ -1896,7 +1913,7 @@ export const useChatAI = ({
 
                         const isPreview = /preview[-_]?order/i.test(fname);
                         try {
-                            await DB.saveMessage({
+                            await persistLocalMessage({
                                 charId: char.id,
                                 role: 'assistant',
                                 type: 'luckin_card',
@@ -1995,6 +2012,7 @@ export const useChatAI = ({
             const latestId = (max: number, m: Message) => m.charId === char.id ? Math.max(max, m.id) : max;
             const previewBaselineMaxId = currentMsgs.reduce(latestId, contextMsgs.reduce(latestId, 0));
             const setMessagesWithPreviewHandover = (msgs: Message[]) => {
+                if (charRef.current?.id !== char.id) return;
                 delivered ||= hasNewAssistantReply(msgs, char.id, previewBaselineMaxId);
                 const newlyHandedOverIds = findNewStreamPreviewHandoverIds(
                     msgs,
@@ -2029,7 +2047,11 @@ export const useChatAI = ({
                 commentAuthorNameCache: commentAuthorNameCacheRef.current,
                 commentParentIdCache: commentParentIdCacheRef.current,
             };
+            if (turn && rawAiContent.trim()) turn = await received(turn, rawAiContent);
+            if (charRef.current?.id !== char.id) throw new Error('STALE');
+            if (turn) await verifyTurn(turn);
             await applyAssistantPostProcessing(rawAiContent, {
+                persistLocalMessage,
                 char,
                 userProfile,
                 emojis,
@@ -2068,6 +2090,8 @@ export const useChatAI = ({
                 directives: [],
             });
 
+            if (turn) await closeTurn(turn, 'done');
+            turn = undefined;
             if (!delivered) {
                 // Action-only output can legitimately change state. Never replay it automatically.
                 setReplyIssue(char.id, 'EMPTY', short);
@@ -2090,25 +2114,11 @@ export const useChatAI = ({
 
         } catch (e: any) {
             // Report before touching IndexedDB: even a failed write or hidden log needs a visible explanation.
-            setReplyIssue(char.id, classifyReplyError(e, stage), short);
-            try {
-                const errMsg = e?.message || String(e);
-                // 瑞一杯模式下报错: 大概率是聊天模型/中转不支持 function calling(tools) → 带 tools 一发就 400。
-                // 在 APK 里看不到控制台, 这里把完整原因 + 解法存成可读消息, 方便排查。
-                if (e instanceof TokenmarketSignatureError) {
-                    addToast(errMsg, 'error');
-                } else if (luckinChatRef?.current?.active && /\b400\b|tool|function[_\s-]?call/i.test(errMsg)) {
-                    await DB.saveMessage({
-                        charId: char.id, role: 'system', type: 'text',
-                        content: `[瑞一杯失败] ${errMsg}\n\n大概率是你当前聊天用的「模型/中转」不支持函数调用(function calling / tools)——瑞一杯靠角色自己调工具点单, 模型不支持就会直接报 400。\n解决: 换一个支持 tools 的模型/中转 (如官方 OpenAI / Claude / 多数主流中转)。\n另外确认: APK 是全新存储, 你的聊天 API 配置(密钥/地址/模型)在 APK 里填好了吗?`,
-                    });
-                } else {
-                    await DB.saveMessage({ charId: char.id, role: 'system', type: 'text', content: `[回复处理失败: ${errMsg}]` });
-                }
-                setMessages(await DB.getRecentMessagesByCharId(char.id, 200));
-            } catch {
-                console.warn('[Chat] Could not save the error notice');
+            let issue = classifyReplyError(e, stage);
+            if (turn && issue !== 'STALE' && issue !== 'SAVE') {
+                issue = turn.state === 'received' ? 'SAVE' : await failedTurn(turn, e).catch(() => 'PENDING' as const);
             }
+            setReplyIssue(char.id, issue, short);
         } finally {
             KeepAlive.stop();
             setIsTyping(false);
@@ -2163,7 +2173,7 @@ export const useChatAI = ({
 
                 // 缓冲区处理（LLM提取 + Embedding向量化）
                 const recentMsgs = await DB.getRecentMessagesByCharId(char.id, 50);
-                processNewMessagesWithAutoArchive(recentMsgs, char.id, charName, mpEmb, mpLLM, userProfile?.name || '', false, (stage) => {
+                processNewMessagesWithAutoArchive(recentMsgs, char.id, charName, {...mpEmb,interactionId}, {...mpLLM,interactionId}, userProfile?.name || '', false, (stage) => {
                         setMemoryPalaceStatus(stage);
                     })
                     .then(async (pipelineResult) => {
@@ -2185,7 +2195,7 @@ export const useChatAI = ({
                             setMemoryPalaceStatus(`${charName}闭上眼睛，开始整理内心…`);
                             const persona = [char.systemPrompt || '', char.worldview || ''].filter(Boolean).join('\n');
                             const result = await runCognitiveDigestion(
-                                char.id, charName, persona, mpLLM, false, userProfile?.name, mpEmb,
+                                char.id, charName, persona, {...mpLLM,interactionId}, false, userProfile?.name, {...mpEmb,interactionId},
                                 // 消化链路可能含多次 LLM 调用（审视→历史回填续传→门牌整理），
                                 // 实时刷状态条让用户知道后台在干活、别急着关页面
                                 (stage) => setMemoryPalaceStatus(`${charName}${stage}`),

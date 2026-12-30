@@ -205,6 +205,7 @@ describe('群聊背景的时间标注', () => {
     };
 
     it('前台聊天带「约 X 分钟前」；打包时只留绝对时间戳', async () => {
+        await DB.saveGroup(groups[0]);
         await DB.saveMessage({
             charId: 'user', groupId: 'g-fp', role: 'user', type: 'text',
             content: '今晚吃火锅吗', timestamp: Date.now() - 3 * 60_000,

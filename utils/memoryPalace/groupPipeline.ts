@@ -19,8 +19,10 @@ import type { Message, CharacterProfile, GroupProfile } from '../../types';
 import type { EmbeddingConfig, MemoryNode, RemoteVectorConfig, MemoryVector } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { DB } from '../db';
-import { MemoryNodeDB, MemoryVectorDB, ensureFloat32 } from './db';
-import { getEmbeddings, cosineSimilarity } from './embedding';
+import { MemoryNodeDB, MemoryVectorDB, commitExtraction } from './db';
+import { cite, quoted } from './evidence';
+import { splitMemoryTurns } from './pipeline';
+import { getEmbeddings } from './embedding';
 import { extractGroupMemoriesFromBuffer } from './groupExtraction';
 import { isMessageSemanticallyRelevant } from '../messageFormat';
 
@@ -29,7 +31,7 @@ const HOT_ZONE_SIZE_GROUP = 300;
 // export：群设置的成员记忆状态面板文案里引用「满 N 条自动触发」，不硬编码
 export const BUFFER_THRESHOLD_GROUP = 200;
 const PROCESS_RATIO = 0.85;
-const DEDUP_THRESHOLD = 0.9;
+
 
 const LAST_MSG_KEY_GROUP = (groupId: string) => `mp_lastMsgId_group_${groupId}`;
 
@@ -38,10 +40,6 @@ function getLastProcessedGroupId(groupId: string): number {
         const val = parseInt(localStorage.getItem(LAST_MSG_KEY_GROUP(groupId)) || '0', 10);
         return isNaN(val) || val < 0 ? 0 : val;
     } catch { return 0; }
-}
-
-function setLastProcessedGroupId(groupId: string, msgId: number): void {
-    try { localStorage.setItem(LAST_MSG_KEY_GROUP(groupId), String(msgId)); } catch {}
 }
 
 /** 对外只读包装：群记忆宫殿处理到的最后一条消息 id（成员记忆状态面板展示进度用） */
@@ -206,7 +204,8 @@ export async function processGroupNewMessages(
         const hotZoneStartIdx = totalCount - HOT_ZONE_SIZE_GROUP;
         const hotZoneStartId = textMsgs[hotZoneStartIdx].id;
 
-        const lastProcessedId = getLastProcessedGroupId(group.id);
+        const cursor='group_'+group.id;
+        const lastProcessedId = (await DB.getAssetRaw('mp_hwm_v1_'+cursor))?.msgId ?? getLastProcessedGroupId(group.id);
         const buffer = textMsgs.filter(m => m.id > lastProcessedId && m.id < hotZoneStartId);
 
         if (buffer.length < BUFFER_THRESHOLD_GROUP) {
@@ -216,11 +215,10 @@ export async function processGroupNewMessages(
 
         // 4. 取前 85%
         const processCount = Math.ceil(buffer.length * PROCESS_RATIO);
-        const toProcess = buffer.slice(0, processCount);
-        const keptTail = buffer.length - processCount;
+        const toProcess = splitMemoryTurns(buffer.slice(0,processCount))[0] || [];
         if (toProcess.length === 0) return { stored: 0, perMemberStored: {}, reason: 'threshold' };
 
-        console.log(`🏰 [GroupPalace] 群 ${group.name}：开始处理 ${toProcess.length} 条群消息（保留尾部 ${keptTail} 条）`);
+        console.log(`🏰 [GroupPalace] 群 ${group.name}：开始处理 ${toProcess.length} 条群消息（保留尾部 ${buffer.length-toProcess.length} 条）`);
         onProgress?.(`正在整理 ${toProcess.length} 条群消息...`);
 
         // 5. LLM 提取（第三人称草稿）
@@ -236,110 +234,50 @@ export async function processGroupNewMessages(
             lightLLM,
         );
 
-        if (drafts.length === 0) {
-            console.warn(`🏰 [GroupPalace] 群 ${group.name}：提取 0 条群记忆，不更新水位线，下次重试`);
-            return { stored: 0, perMemberStored: {}, extracted: 0, processedMessageCount: toProcess.length };
-        }
-
-        console.log(`🏰 [GroupPalace] 群 ${group.name}：提取 ${drafts.length} 条群记忆，开始为 ${enabledMembers.length} 个成员各持久化一份`);
-        onProgress?.(`提取到 ${drafts.length} 条群记忆，正在向量化并存入 ${enabledMembers.length} 个成员的记忆宫殿...`);
-
-        // 6. 为每个开启记忆宫殿的成员各存一份
-        //    每个成员用 ta 自己的 embedding 配置——这样 retrieve 时向量空间一致
-        const perMemberStored: Record<string, number> = {};
-        const remoteVectorCfg = readRemoteVectorConfig();
-        let totalStored = 0;
-
+        const nodes:MemoryNode[]=[], vectors:MemoryVector[]=[];
+        const perMemberStored: Record<string,number>={};
+        const sources=new Map(toProcess.map(m=>[m.id,m]));
+        const embeddings=new Map<string,Float32Array>();
         for (const member of enabledMembers) {
-            const memberEmb = getEmbeddingConfigForMember(member, globalEmb);
-            if (!memberEmb) {
-                console.warn(`🏰 [GroupPalace] 成员 ${member.name} 没有 embedding 配置，跳过 ta 这一份`);
-                perMemberStored[member.id] = 0;
-                continue;
+            const known=new Set<string>();
+            const selected=drafts.flatMap(d=>{
+                const evidence=cite(d,sources,member.id);
+                const content=quoted(evidence);
+                if (!content || known.has(content)) return [];
+                known.add(content);
+                return [{...d,content,evidence}];
+            });
+            perMemberStored[member.id]=selected.length;
+            if (!selected.length) continue;
+            const config=getEmbeddingConfigForMember(member,globalEmb);
+            if (!config) throw Error('缺少成员向量配置');
+            const key=(s:string)=>JSON.stringify([config.baseUrl,config.model,config.dimensions,s]);
+            const missing=selected.map(d=>d.content).filter(s=>!embeddings.has(key(s)));
+            if (missing.length) {
+                const result=await getEmbeddings(missing,config);
+                missing.forEach((s,i)=>embeddings.set(key(s),result[i]));
             }
-
-            try {
-                // 6a. 这个成员现有向量（用于本批去重）
-                const existingVectors = await MemoryVectorDB.getAllByCharId(member.id);
-
-                // 6b. 嵌入这个成员的所有 drafts
-                const texts = drafts.map(d => d.content);
-                const vectors = await getEmbeddings(texts, memberEmb);
-
-                let storedForMember = 0;
-                for (let i = 0; i < drafts.length; i++) {
-                    const draft = drafts[i];
-                    const vector = vectors[i];
-
-                    // 与该成员已有记忆去重（同样的群记忆草稿可能跟以前的群记忆撞）
-                    // ev.vector 声明上有 number[] / Float32Array / Uint8Array 三态，
-                    // ensureFloat32 统一（DB 层已经转好，这里是恒等返回），别让
-                    // cosineSimilarity 把 Uint8Array 的原始字节当成分量读。
-                    const isDup = existingVectors.some(ev => cosineSimilarity(vector, ensureFloat32(ev.vector)) > DEDUP_THRESHOLD);
-                    if (isDup) {
-                        console.log(`♻️ [GroupPalace] ${member.name}：重复群记忆跳过 "${draft.content.slice(0, 30)}..."`);
-                        continue;
-                    }
-
-                    const node: MemoryNode = {
-                        id: generateGroupMemoryId(),
-                        charId: member.id,
-                        content: draft.content,
-                        room: draft.room,
-                        tags: draft.tags,
-                        importance: draft.importance,
-                        mood: draft.mood,
-                        valence: draft.valence,
-                        arousal: draft.arousal,
-                        embedded: true,
-                        createdAt: draft.createdAt,
-                        lastAccessedAt: draft.createdAt,
-                        accessCount: 0,
-                        eventBoxId: null,
-                        origin: 'extraction',
-                        groupId: group.id,
-                        groupName: group.name,
-                    };
-                    await MemoryNodeDB.save(node);
-
-                    const memVec: MemoryVector = {
-                        memoryId: node.id,
-                        charId: member.id,
-                        vector,
-                        dimensions: memberEmb.dimensions,
-                        model: memberEmb.model,
-                    };
-                    await MemoryVectorDB.save(memVec);
-
-                    // 远程向量异步同步（fire-and-forget）
-                    if (remoteVectorCfg?.enabled && remoteVectorCfg.initialized) {
-                        try {
-                            const { upsertVector } = await import('./supabaseVector');
-                            upsertVector(remoteVectorCfg, node.id, member.id, vector, node, memberEmb.dimensions, memberEmb.model).catch(() => {});
-                        } catch { /* 忽略动态导入失败 */ }
-                    }
-
-                    existingVectors.push(memVec);
-                    storedForMember++;
-                }
-
-                perMemberStored[member.id] = storedForMember;
-                totalStored += storedForMember;
-                console.log(`🏰 [GroupPalace] ${member.name}：存入 ${storedForMember} 条群记忆`);
-            } catch (e: any) {
-                console.warn(`🏰 [GroupPalace] ${member.name} 持久化群记忆失败: ${e.message}（其他成员继续）`);
-                perMemberStored[member.id] = 0;
+            for (const d of selected) {
+                const id=generateGroupMemoryId();
+                nodes.push({id,charId:member.id,content:d.content,room:d.room,tags:[],importance:d.importance,
+                    mood:d.mood, valence:d.valence,arousal:d.arousal,embedded:true,createdAt:d.evidence[0].time,
+                    lastAccessedAt:d.createdAt,accessCount:0,eventBoxId:null,origin:'extraction',groupId:group.id,
+                    groupName:group.name,evidence:d.evidence,sourceMessageIds:d.evidence.map(r=>r.id),sourceScope:'message'});
+                vectors.push({memoryId:id,charId:member.id,vector:embeddings.get(key(d.content))!,
+                    dimensions:config.dimensions,model:config.model});
             }
         }
-
-        // 7. 更新群聊水位线（即使部分成员失败也推进——避免重复提取）
-        if (totalStored > 0) {
-            const newHighWaterMark = toProcess[toProcess.length - 1].id;
-            setLastProcessedGroupId(group.id, newHighWaterMark);
-            console.log(`✅ [GroupPalace] 群 ${group.name}：处理完成 ${totalStored} 条总入库, hwm ${lastProcessedId} → ${newHighWaterMark}`);
-        } else {
-            console.warn(`🏰 [GroupPalace] 群 ${group.name}：所有成员都没存进 0 条，不更新水位线`);
+        await commitExtraction(nodes,vectors,lastProcessedId,toProcess[toProcess.length-1].id,cursor,
+            {group:group.id,sources:toProcess});
+        const remote=readRemoteVectorConfig();
+        if (remote?.enabled && remote.initialized) {
+            const {upsertVector}=await import('./supabaseVector');
+            for (const [i,n] of nodes.entries()) {
+                const v=vectors[i];
+                await upsertVector(remote,n.id,n.charId,v.vector as Float32Array,n,v.dimensions,v.model).catch(()=>{});
+            }
         }
+        const totalStored=nodes.length;
 
         return {
             stored: totalStored,

@@ -1666,7 +1666,7 @@ ${!shouldGenerateTodo ? `(系统: 今日待办已存在，无需生成，请忽�
     // PIXEL HOME SCREEN
     if (viewState === 'pixelHome' && char) {
         return (
-            <PixelHomeView
+            <PixelHomeView key={char.id}
                 charId={char.id}
                 charName={char.name}
                 charAvatar={char.avatar}

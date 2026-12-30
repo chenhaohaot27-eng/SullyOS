@@ -5,6 +5,8 @@ import {
     getEffectiveMountedWorldbooks,
 } from './groupWorldbooks';
 import type { CharacterProfile, CharacterGroup, Worldbook, MountedWorldbook } from '../types';
+import { buildTheaterWorldbookSlots, createStoryTheaterDraft, resolveTheaterBookSelection, theaterBooksAfterCastChange } from './storyTheater';
+import { ContextBuilder } from './context';
 
 const mkBook = (id: string, title: string): Worldbook => ({
     id, title, content: `${title} 正文`, category: '测试', createdAt: 1, updatedAt: 1,
@@ -60,4 +62,84 @@ describe('分组共享世界书', () => {
         expect(effective.filter(b => b.id === 'same').length).toBe(1);
         expect(effective[0].title).toBe('个人书');
     });
+});
+it('02-08 分组中的同名和同号均不能替代个人挂载，剧场也遵循该顺序',async()=>{
+    const group={id:'g',name:'画室',worldbookIds:['other','mine','unique']};
+    const worldbooks=[mkBook('other',' 画室 '),mkBook('mine','组内版本'),mkBook('unique','门厅')];
+    setGroupWorldbookSnapshotProvider(()=>({characterGroups:[group],worldbooks}));
+    const actor=mkChar('a','g',[mkMounted('mine','画室')]);
+    expect(getEffectiveMountedWorldbooks(actor).map(b=>b.title)).toEqual(['画室','门厅']);
+    const {dedupeTheaterWorldbooks}=await import('./storyTheater');
+    expect(dedupeTheaterWorldbooks([mkChar('b','g'),actor]).map(b=>b.title).sort()).toEqual(['画室','门厅'].sort());
+});
+
+it.each(['ab', 'ba'])('02-08 新演员不自动共享，选中同一本正文才沿用选择，演员顺序 %s', order => {
+    const group = { id: 'g', name: '画室', worldbookIds: ['book'] };
+    const shared = { ...mkBook('book', '画室'), content: '分组正文' };
+    const personal = { ...mkMounted('book', '画室'), content: '个人正文' };
+    setGroupWorldbookSnapshotProvider(() => ({ characterGroups: [group], worldbooks: [shared] }));
+    const a = mkChar('a', 'g');
+    const b = mkChar('b', 'g', [personal]);
+    const cast = order === 'ab' ? [a, b] : [b, a];
+    let draft = createStoryTheaterDraft();
+    const change = (...ids: string[]) => {
+        draft = { ...draft, ...theaterBooksAfterCastChange(draft, cast, ids), characterIds: ids };
+    };
+    const prompt = () => buildTheaterWorldbookSlots(
+        draft.storyBooks!.filter(book => draft.selectedWorldbookIds.includes(book.id)), [], '玩家',
+    ).worldAfter;
+    change(order[0]);
+    expect(prompt()).toBe('');
+    change(...order);
+    expect(prompt()).toBe('');
+    expect(draft.storyBooks?.map(book => book.content)).toEqual(['个人正文']);
+    draft.selectedWorldbookIds = ['book'];
+    change('b');
+    expect(prompt()).toContain('个人正文');
+    change('a');
+    expect(prompt()).toBe('');
+    draft.selectedWorldbookIds = ['book'];
+    expect(prompt()).toContain('分组正文');
+    change(...order);
+    expect(prompt()).toBe('');
+    expect(getEffectiveMountedWorldbooks(b)[0].content).toBe('个人正文');
+    expect(getEffectiveMountedWorldbooks(a)[0].content).toBe('分组正文');
+});
+
+it('02-08 演员和面具的记忆段不旁路注入未勾选的同名异号世界书', () => {
+    const group = { id: 'g', name: '画室', worldbookIds: ['group'] };
+    const worldbooks = [{ ...mkBook('group', '画室'), content: 'GROUP_MARKER' }];
+    setGroupWorldbookSnapshotProvider(() => ({ characterGroups: [group], worldbooks }));
+    const a = mkChar('a', 'g');
+    const b = mkChar('b', 'g', [{ ...mkMounted('mine', '画室'), content: 'PERSONAL_MARKER' }]);
+    const core = (actor: CharacterProfile, skipWorldbooks: boolean) => ContextBuilder.buildCoreContext(
+        actor, { name: '玩家' } as any, true, '', { skipUserProfile: true, skipWorldbooks }, { skipTimeAwareness: true },
+    );
+    expect(core(a, false)).toContain('GROUP_MARKER');
+    expect(core(b, false)).toContain('PERSONAL_MARKER');
+    for (const actor of [a, b]) expect(core(actor, true)).not.toMatch(/GROUP_MARKER|PERSONAL_MARKER/);
+});
+
+it('02-08 旧稿同号异文只暂缓有冲突的选择，冻结版本和明确重选不受影响', () => {
+    const group = { id: 'g', name: '画室', worldbookIds: ['same', 'plain'] };
+    const shared = mkBook('same', '画室');
+    const plain = mkBook('plain', '门厅');
+    const personal = { ...mkMounted('same', '画室'), content: '另一版本' };
+    setGroupWorldbookSnapshotProvider(() => ({ characterGroups: [group], worldbooks: [shared, plain] }));
+    const a = mkChar('a', 'g');
+    const b = mkChar('b', 'g', [personal]);
+    const old = { ...createStoryTheaterDraft(), selectedWorldbookIds: ['same', 'plain'] };
+    for (const actors of [[a, b], [b, a], [b]]) {
+        const checked = resolveTheaterBookSelection(old, actors);
+        expect(checked.pendingWorldbookIds).toEqual(['same']);
+        expect(checked.selectedWorldbookIds).toEqual(['plain']);
+        expect(resolveTheaterBookSelection({ ...old, ...checked }, actors)).toEqual(checked);
+        const confirmed = { ...old, storyBooks: checked.storyBooks, pendingWorldbookIds: [] };
+        expect(resolveTheaterBookSelection(confirmed, actors).selectedWorldbookIds).toEqual(['same', 'plain']);
+        const frozen = resolveTheaterBookSelection({ ...old, storyBooks: [shared, plain] }, actors);
+        expect(frozen.pendingWorldbookIds).toEqual([]);
+        expect(frozen.storyBooks[0].content).toBe(shared.content);
+    }
+    expect(old.selectedWorldbookIds).toEqual(['same', 'plain']);
+    expect(resolveTheaterBookSelection(old, [a]).pendingWorldbookIds).toEqual([]);
 });

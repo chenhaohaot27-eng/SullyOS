@@ -159,6 +159,7 @@ export function listRecallableMonths(memories: AgenticToolMemory[] | undefined):
     if (!memories?.length) return [];
     const months = new Set<string>();
     for (const mem of memories) {
+        if (mem.mood==='palace') continue;
         const iso = /(\d{4})-(\d{1,2})/.exec(mem.date);
         if (iso) months.add(`${iso[1]}-${iso[2].padStart(2, '0')}`);
         const cn = /(\d{4})年\s*(\d{1,2})\s*月/.exec(mem.date);
@@ -183,6 +184,7 @@ export async function runRecall(
         return { ok: false, reason: 'no_logs', yearMonth: targetMonth };
     }
     const logs = char.memories.filter(mem => {
+        if (mem.mood==='palace') return false;
         return mem.date.includes(targetMonth) || mem.date.includes(`${args.year}年${parseInt(args.month)}月`);
     });
     if (logs.length === 0) {

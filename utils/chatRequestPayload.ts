@@ -28,7 +28,7 @@ import type { MusicCfg, Song, LyricLine, MusicPlaybackSnapshot, RecentTrackChang
 import { loadMusicCfgStandalone } from '../context/MusicContext';
 import { findPendingSharedSong, buildSharedSongContextBlock } from './musicContext';
 import { isPromptBuildSkipped, isSystemMessageMergeEnabled } from './devDebug';
-import { NORMAL_CHAT_STYLE, plainChat, personalContext, stripObviousNarration } from './individualMemory';
+import { allowCallAndPushState, NORMAL_CHAT_STYLE, plainChat, personalContext, stripObviousNarration } from './individualMemory';
 import { mergeSystemMessages } from './systemMessageMerge';
 import { injectWorldbookDepthEntries, resolveWorldbookEntries } from './worldbook';
 import { getEffectiveMountedWorldbooks } from './groupWorldbooks';
@@ -53,6 +53,8 @@ export interface UserListeningContext {
 }
 
 export interface BuildChatPayloadInput {
+    interactionId?:string;
+    worldId?: string;
     replyBudget?: ReplyBudget;
     char: CharacterProfile;
     userProfile: UserProfile;
@@ -113,6 +115,7 @@ export interface BuildChatPayloadInput {
      * 出现两个钟、两份热搜、两套工具名。
      */
     timelyByWorker?: boolean;
+    pushDelivery?: boolean;
     /** 普通私聊发送前按数据库实况构建；只承载时间与跨 App 已确认事件，不修改历史。 */
     continuitySnapshot?: ContinuitySnapshot;
     /**
@@ -227,10 +230,11 @@ export function deriveRecentTrackSwitchForChar(
  */
 export async function buildChatRequestPayload(input: BuildChatPayloadInput): Promise<BuildChatPayloadResult> {
     const {
-        char, userProfile, groups, historyMsgs, contextLimit,
+        userProfile, groups, contextLimit,
         realtimeConfig, innerState,
         translationConfig, htmlMode, thinkingChain, mcdMiniSnap, luckinMiniSnap, luckinChat,
     } = input;
+    const char = { ...input.char, memoryPalaceInjection: '', roomPlatesInjection: '' };
     // 角色可见性必须在统一载荷层再次收口。UI 聊天、1.0 本地主动消息、2.0 推送、
     // 彼方/小小窝等调用方各自维护筛选很容易漏掉一条路径；一旦把全量表情传进来，
     // 模型既会看到其他角色的专属表情，历史里的同名表情也可能反查到错误 URL。
@@ -240,13 +244,15 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
         input.categories,
         char.id,
     );
+    const own = (m: Message) => m.charId === char.id && !m.groupId;
+    const historyMsgs = input.historyMsgs.filter(own);
     const asChat = (rows: Message[]) => rows.filter(plainChat).map(m => {
         if (m.role !== 'assistant' || m.type !== 'text') return m;
         const content = stripObviousNarration(m.content, char.name);
         return content === m.content ? m : { ...m, content };
     });
     const chatHistory = asChat(historyMsgs);
-    const rawRecentMsgsHint = asChat(input.recentMsgsHint ?? historyMsgs);
+    const rawRecentMsgsHint = asChat(input.recentMsgsHint?.filter(own) ?? historyMsgs);
     const useVisionDescriptions = input.visionApiConfig?.enabled === true;
     let historyMsgsForPrompt = chatHistory;
     let recentMsgsHint = rawRecentMsgsHint;
@@ -296,7 +302,12 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     }
 
     // ── 1. Memory Palace 向量召回 ─────────────────────────
-    await injectMemoryPalace(char, recentMsgsHint, input.recallQueryHint, userProfile?.name);
+    const includeState = allowCallAndPushState || !(input.timelyByWorker || input.pushDelivery);
+    try {
+        await injectMemoryPalace(char, recentMsgsHint, input.recallQueryHint, userProfile?.name,input.interactionId,includeState);
+    } catch {
+        char.memoryPalaceInjection = char.roomPlatesInjection = '';
+    }
 
     // ── 2. 解析音乐共听（如果 caller 没显式给，就从 snapshot 推） ──
     let userListeningContext = input.userListeningContext;
@@ -478,7 +489,7 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     // findPendingSharedSong）；历史里的旧分享在 buildMessageHistory 只是一行短投影，
     // 不会带歌词。歌词/insight 拉取是普通 HTTP，失败静默降级为 metadata-only，
     // 绝不影响这一次正常角色回复，更不存在第二次模型调用。
-    const pendingSharedSong = findPendingSharedSong(input.historyMsgs);
+    const pendingSharedSong = findPendingSharedSong(historyMsgs);
     if (pendingSharedSong) {
         try {
             const musicBlock = await buildSharedSongContextBlock({
@@ -516,6 +527,8 @@ export async function buildChatRequestPayload(input: BuildChatPayloadInput): Pro
     volatileTail += input.replyBudget
         ? excerpt(personalNotes, input.replyBudget === 'compact' ? 1500 : 8000)
         : personalNotes;
+    if (includeState) volatileTail += await import('./livingWorld/knowledge').then(m => m.knownContext(char.id, chatHistory, input.worldId,
+        input.replyBudget === 'compact' ? 420 : 1500, char.contextUserStartMessageId)).catch(()=>'');
     volatileTail += parts.recencyTail + NORMAL_CHAT_STYLE;
 
     // 结构：[稳定 system] + [历史消息] + [易变状态 system] (+ 末尾 reminder)。

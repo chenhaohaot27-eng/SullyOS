@@ -69,42 +69,13 @@ describe('utils 层直写 DB 后的内存回灌（事件名契约）', () => {
   });
 });
 
-// ─── 备份导入后的云端对账 ───
-
-describe('备份导入后跟 amsg2 云端对账', () => {
-  const importTail = () =>
-    sliceBetween(read(OS_CONTEXT), '// ─── 主动消息 2.0：导入后跟云端对一次账', 'setSysOperation({ status: \'idle\', message: \'\', progress: 100 })');
-
-  it('没配 worker 一个请求都不发', () => {
-    const tail = importTail();
-    expect(tail).toContain('ActiveMsgStore.getGlobalConfig()');
-    expect(tail).toMatch(/workerUrl\?\.trim\(\)[\s\S]*?if \(amsgWorkerUrl\)/);
-  });
-
-  it('无主任务（角色已不在新档里）逐个 cancel', () => {
-    const tail = importTail();
-    expect(tail).toContain('ActiveMsgClient.listAllTasks()');
-    expect(tail).toContain('knownCharIds.has(owner)');
-    expect(tail).toContain('ActiveMsgClient.cancelTask(');
-  });
-
-  it('任务没投影出主人时也当无主任务取消，不额外设门跳过', () => {
-    const tail = importTail();
-    expect(tail).not.toContain('hasCharIdProjection');
-    // 只有「主人还在新档里」才放过，其余（含没主人的）一律取消
-    expect(tail).toMatch(/if \(owner && knownCharIds\.has\(owner\)\) continue;[\s\S]*?cancelTask\(/);
-  });
-
-  it('导入进来的角色刷云端快照 + 凭据走同一个入口上传', () => {
-    const tail = importTail();
-    expect(tail).toContain('syncAmsgToolConfigAndPrompts(');
-    expect(tail).toContain('characters: importedChars');
-  });
-
-  it('整段 best-effort：云端够不着不让导入失败', () => {
-    const tail = importTail();
-    expect(tail).toMatch(/try \{[\s\S]*?\} catch \(e\) \{[\s\S]*?console\.warn/);
-    expect(tail).not.toContain('throw');
+// Local restoration must not mutate the remote queue or send credentials.
+describe('备份恢复不回放云端请求', () => {
+  const importPath = () => sliceBetween(read(OS_CONTEXT), 'const importSystem = async', 'const resetSystem = async');
+  it.each(['ActiveMsgClient.listAllTasks(', 'ActiveMsgClient.cancelTask(', 'syncAmsgToolConfigAndPrompts(',
+    'markAmsgStateDirty(', 'ActiveMsgClient.createTask('])('导入不调用 %s', call => {
+      expect(importPath()).toContain('DB.importFullData(data');
+      expect(importPath()).not.toContain(call);
   });
 });
 
@@ -160,19 +131,26 @@ describe('其余打脏入口接线', () => {
     }
   });
 
-  it('DateApp：轮次落库与删改处理器都打脏（对齐 Chat.tsx）', () => {
+  it('DateApp：发送和编辑打脏，单删、批删与历史删除走同一快照同步及失败续传', () => {
     const src = read('../apps/DateApp.tsx');
     for (const [start, end] of [
       ['const handleSendMessage = async', 'const handleReroll'],
       ['const handleReroll = async', '// --- Editing & Deletion ---'],
-      ['const handleDeleteMessage = async', 'const handleDeleteMessages'],
-      ['const handleDeleteMessages = async', 'const confirmEditMessage'],
-      ['const confirmEditMessage = async', '// --- History Long Press ---'],
-      ['const handleHistoryDelete = async', 'const handleHistoryEditOpen'],
+      ['const confirmEditMessage = async', '// --- 目录式历史'],
       ['const handleHistoryEditConfirm = async', 'const onExitSession'],
     ] as const) {
       expect(sliceBetween(src, start, end), `${start} 里少了打脏调用`).toContain('markDateTurnDirty(');
     }
+    for (const name of ['handleDeleteMessage','handleDeleteMessages','handleHistoryDelete']) {
+      expect(src).toMatch(new RegExp('const '+name+' = [^\\n]+=> deleteSelectedHistory\\('));
+    }
+    const deletion=sliceBetween(src,'const deleteSelectedHistory = async','const handleDeleteMessage =');
+    const commit=deletion.indexOf('await deleteDateHistory(plan, selection)');
+    expect(commit).toBeGreaterThanOrEqual(0);
+    expect(deletion.indexOf('await retryDeletionSync(targetId)')).toBeGreaterThan(commit);
+    const sync=sliceBetween(src,'const retryDeletionSync = async','const deleteSelectedHistory = async');
+    expect(sync).toContain('finishDateDeletionSync(targetId');
+    expect(sync).toContain('await ActiveMsgClient.syncCharFirePacks(');
   });
 
   it('Chat：日程编辑 / 删除 / 跨天重新生成 + 生活记录否决都打脏', () => {

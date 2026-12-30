@@ -137,7 +137,8 @@ export function buildGroupHistoryBlock(
             content = rawText;
         }
         // 引用回复：对齐私聊 chatPrompts 的格式——被引用原话独立成行，新回复另起一行突出
-        if (m.replyTo) {
+        // A visible reply may quote a message sent before a participant joined.
+        if (m.replyTo && msgs.some(row => row.id === m.replyTo!.id && row.content === m.replyTo!.content)) {
             const rawQuote = typeof m.replyTo.content === 'string' ? m.replyTo.content : '';
             const quoted = rawQuote.length > 60 ? rawQuote.slice(0, 60) + '…' : rawQuote;
             lines.push(`${timePrefix}[${name} 引用了 ${m.replyTo.name || '对方'} 说的「${quoted}」，并回复了 ↓]\n${name}: ${content}`);

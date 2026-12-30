@@ -234,7 +234,7 @@ describe('mergeCloudPlateEntries — 护住提交之后才出现的条目', () =
     );
     expect(right[0].id).toBe('pe_home');
     expect(right[0].firstLearnedAt).toBe(100);
-    expect(right[0].sourceCount).toBe(6);
+    expect(right[0].sourceCount).toBe(5); // 继承来源，改述不算新证据
   });
 });
 

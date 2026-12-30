@@ -19,7 +19,7 @@ import type {
     CharacterProfile, UserProfile, GroupProfile, RealtimeConfig, APIConfig,
     WorldProfile, WorldEpisode, WorldCharBeat, WorldCardMeta,
 } from '../../types';
-import { DB } from '../db';
+import { DB, openDB } from '../db';
 import { buildChatRequestPayload } from '../chatRequestPayload';
 import { safeFetchJson } from '../safeApi';
 import { processNewMessagesWithAutoArchive } from '../memoryPalace/autoArchive';
@@ -31,6 +31,7 @@ import {
 } from './prompts';
 import { ensureThreads, applyBeatToThreads, applyNpcGroupLines, applyNpcDms, npcInboxes } from './threads';
 import { shouldCloseChapter, summarizeChapter, SIM_CHAPTER_CLOCKS } from './chapters';
+import { beginWorldTick, type WorldTick } from './scheduler';
 
 interface MemoryConfigLike {
     embedding?: { baseUrl?: string; apiKey?: string; model?: string; dimensions?: number };
@@ -46,6 +47,7 @@ export interface WorldEpisodeDeps {
     realtimeConfig?: RealtimeConfig;
     memoryPalaceConfig?: MemoryConfigLike;
     trigger: 'observe' | 'tick';
+    tick?: WorldTick;
 }
 
 export interface WorldEpisodeResult {
@@ -79,7 +81,10 @@ const dispatch = (name: string, detail: any) => {
  * B 对 A 怎么想由 B 自己的演绎轮决定——两边完全可以不对等。不存在的边按 50 起步。
  */
 export function applyRelationshipDeltas(world: WorldProfile, beats: WorldCharBeat[], members: { id: string; name: string }[]): void {
-    const idOf = (name: string) => members.find(m => m.name === name)?.id;
+    const idOf = (name: string) => {
+        const matches = members.filter(m => m.name === name);
+        return matches.length === 1 ? matches[0].id : undefined;
+    };
     for (const beat of beats) {
         for (const rd of beat.relationshipDeltas || []) {
             const otherId = idOf(rd.withName);
@@ -271,8 +276,86 @@ export async function injectWorldCard(world: WorldProfile, beat: WorldCharBeat, 
     });
 }
 
+// Publish the episode, its world clock, relationship changes and optional private card together.
+// A stale tab may neither replace a newer round nor apply the same beat twice.
+type BeatRecord = {
+    id:string; episodeId:string; revision:string; cardId?:number;
+    previousRelationships:WorldProfile['relationships']; appliedRelationships:WorldProfile['relationships'];
+};
+const beatKey = (worldId:string, round:number, actor:string) => 'beat:'+JSON.stringify([worldId,round,actor]);
+async function readBeat(id:string):Promise<BeatRecord|undefined> {
+    const db=await openDB();
+    return new Promise((resolve,reject)=>{
+        const read=db.transaction('living_world').objectStore('living_world').get(id);
+        read.onsuccess=()=>resolve(read.result);
+        read.onerror=()=>reject(read.error);
+    });
+}
+
+async function commitEpisode(before: WorldProfile, next: WorldProfile, episode: WorldEpisode,
+    previous?: WorldEpisode, beat?: WorldCharBeat, replay?:BeatRecord) {
+    const db = await openDB();
+    next.updatedAt = Math.max(before.updatedAt + 1, Date.now());
+    const revision = crypto.randomUUID();
+    await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['worlds','world_episodes','messages','living_world'],'readwrite');
+        const worlds=tx.objectStore('worlds'), episodes=tx.objectStore('world_episodes');
+        const current=worlds.get(before.id);
+        const prior=episodes.get(episode.id);
+        tx.onabort=()=>reject(tx.error || new Error('家园已变更，请刷新后继续'));
+        tx.oncomplete=()=>resolve();
+        prior.onsuccess=()=>{
+            const w:WorldProfile|undefined=current.result;
+            if (!w || w.updatedAt!==before.updatedAt || w.storyClock!==before.storyClock ||
+                w.timeMode!==before.timeMode || next.storyClock<before.storyClock ||
+                episode.worldId!==w.id || episode.round!==next.storyClock ||
+                JSON.stringify(previous)!==JSON.stringify(prior.result)) return tx.abort();
+            worlds.put(next);
+            episodes.put(episode);
+            if (!beat) return;
+            if (!w.memberIds.includes(beat.charId)) return tx.abort();
+            const id=beatKey(w.id,episode.round,beat.charId);
+            const journal=tx.objectStore('living_world'), cards=tx.objectStore('messages');
+            const actor=beat.charId;
+            const appliedRelationships=next.relationships.filter(r=>r.fromId===actor);
+            const body={content:buildCardContent(next,episode.storyTime,beat),
+                metadata:{...buildWorldCardMeta(next,beat,episode.round,episode.storyTime),worldEventId:id}};
+            if (replay) {
+                const old=journal.get(id);
+                old.onsuccess=()=>{
+                    if (old.result?.revision!==replay.revision || old.result.episodeId!==episode.id) return tx.abort();
+                    journal.put({...old.result,revision,appliedRelationships});
+                    if (replay.cardId && w.timeMode!=='sim') {
+                        const card=cards.get(replay.cardId);
+                        card.onsuccess=()=>{
+                            if (!card.result) return; // never revive a card the user removed
+                            if (card.result.charId!==actor || card.result.type!=='world_card' ||
+                                card.result.metadata?.worldEventId!==id || card.result.metadata.localEditRevision) return tx.abort();
+                            cards.put({...card.result,...body});
+                        };
+                    }
+                };
+                return;
+            }
+            if (previous?.beats.some(b=>b.charId===actor)) return tx.abort();
+            const record={id,kind:'beat',worldId:w.id,episodeId:episode.id,actorId:actor,round:episode.round,
+                revision,timeMode:w.timeMode||'real',appliedRelationships,
+                previousClock:w.storyClock,previousRelationships:w.relationships.filter(r=>r.fromId===actor)};
+            if (w.timeMode!=='sim' && w.injectToChat!==false) {
+                const card=cards.add({charId:actor,role:'assistant',type:'world_card',timestamp:Date.now(),...body});
+                card.onsuccess=()=>journal.add({...record,cardId:card.result});
+            } else journal.add(record);
+        };
+    });
+}
+
 export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpisodeResult> {
-    const { world, characters, apiConfig, userProfile, groups, realtimeConfig, memoryPalaceConfig, trigger } = deps;
+    const { characters, apiConfig, userProfile, groups, realtimeConfig, memoryPalaceConfig, trigger } = deps;
+    const world = structuredClone(deps.world);
+    let persisted = structuredClone(deps.world);
+    let saved: WorldEpisode | undefined;
+    const episodeId = genId('we');
+    const createdAt = Date.now();
 
     if (running.has(world.id)) return { ok: false, reason: 'busy' };
 
@@ -308,6 +391,11 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
     dispatch('world-episode-start', { worldId: world.id, worldName: world.name, storyTime, total: members.length });
 
     try {
+        const current = await DB.getWorld(world.id);
+        if (!current || current.updatedAt !== persisted.updatedAt || current.storyClock !== persisted.storyClock)
+            return { ok:false, reason:'stale' };
+        if (trigger === 'tick' && !(await beginWorldTick(current, deps.tick)))
+            return { ok: false, reason: 'duplicate-or-expired-tick' };
         const lastEpisodes = await DB.getWorldEpisodes(world.id, 2);
         // 给一点纵深：最近两轮的梗概都喂进去，世界才有"昨天"的概念。
         // sim 模式下，已归档（round ≤ simSummarizedClock）的原文不再喂——交给章节总结。
@@ -352,7 +440,7 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                 // 家园内角色的当前时间与日程日期都必须对齐同一把世界钟。
                 const worldChar = alignCharToWorldClock(world, char);
                 const payload = await buildChatRequestPayload({
-                    char: worldChar, userProfile, groups, emojis: [], categories: [],
+                    char: worldChar, worldId: world.id, userProfile, groups, emojis: [], categories: [],
                     historyMsgs, contextLimit, realtimeConfig, recallQueryHint,
                     // 家园可配独立 API（可能不支持视觉，image_url 会 400）→ 历史图片压平成文本占位
                     stripImages: true,
@@ -377,7 +465,6 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                     priorChapter,
                     userName: userProfile?.name || '',
                 });
-                if (directive) consumedDirectiveIds.push(directive.id);
 
                 const data = await safeFetchJson(`${baseUrl}/chat/completions`, {
                     method: 'POST',
@@ -388,7 +475,8 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                         temperature: 0.9, stream: false,
                     }),
                 }, 2, 0, { appName: '家园', charId: char.id, charName: char.name, purpose: `演绎 · ${world.name}` });
-                const beat = parseCharBeat(data.choices?.[0]?.message?.content || '', char, memberNames, world.npcs.map(n => n.name));
+                if (!data.choices?.[0]?.message?.content?.trim() || data.choices[0].finish_reason==='length') throw Error('本轮未完整返回');
+                const beat = parseCharBeat(data.choices[0].message.content, char, memberNames, world.npcs.map(n => n.name));
                 // 落库前剔除和最近动态重复的 post（上一轮 + 本轮已演绎角色）
                 dropDuplicatePosts(beat, collectRecentPosts(lastBeats, beats));
                 beats.push(beat);
@@ -396,8 +484,22 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                 applyBeatToThreads(world, beat, members, round, storyTime);
                 // 瞒下的事落进伏笔栏（pending，等用户点击引爆）
                 collectSeeds(world, beat, round, storyTime);
+                if (directive) consumedDirectiveIds.push(directive.id);
+                applyRelationshipDeltas(world, [beat], members);
+                const partial: WorldEpisode = {
+                    id:episodeId, worldId:world.id, round, storyTime, trigger, createdAt, beats:[...beats],
+                    failedCharIds:members.map(m=>m.id).filter(id=>!beats.some(b=>b.charId===id)),
+                    summary:buildSummary(storyTime, beats, []),
+                };
+                const checkpoint = structuredClone({...world, storyClock:round, realClock:realTarget||world.realClock,
+                    directives:(world.directives||[]).filter(d=>!consumedDirectiveIds.includes(d.id))});
+                await commitEpisode(persisted, checkpoint, partial, saved, beat);
+                persisted = checkpoint;
+                saved = partial;
                 anyCharOk = true;
             } catch (e) {
+                // Once staging has begun, discard the in-memory draft on a write conflict.
+                if (beats.some(b=>b.charId===char.id)) return {ok:false,reason:'write-conflict',episode:saved};
                 // 单个角色失败不拖垮整轮——这半天 ta 只是没什么动静
                 console.error(`[WorldHome] beat failed for ${char.name}:`, e);
             }
@@ -444,7 +546,7 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
         const okIds = new Set(beats.map(b => b.charId));
         const failedCharIds = members.filter(m => !okIds.has(m.id)).map(m => m.id);
         const episode: WorldEpisode = {
-            id: genId('we'),
+            id: episodeId,
             worldId: world.id,
             round,
             storyTime,
@@ -454,11 +556,8 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
             beats,
             failedCharIds: failedCharIds.length > 0 ? failedCharIds : undefined,
             summary: buildSummary(storyTime, beats, npcHooks),
-            createdAt: Date.now(),
+            createdAt,
         };
-        await DB.saveWorldEpisode(episode);
-
-        applyRelationshipDeltas(world, beats, members);
         // armed 伏笔本轮已爆发 → resolved；本轮注入过的用户决策消费掉
         for (const seed of world.seeds || []) {
             if (seed.status === 'armed') seed.status = 'resolved';
@@ -475,7 +574,7 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
             realClock: realTarget || world.realClock,
             updatedAt: Date.now(),
         };
-        await DB.saveWorld(updatedWorld);
+        await commitEpisode(persisted, updatedWorld, episode, saved);
 
         // ── 3.5 sim 模式：攒满 20 天结一卷（小说体总结 + 各角色单视角，归档原文） ──
         const newClock = updatedWorld.storyClock;
@@ -495,6 +594,7 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                     index, prevSynopsis: latestChapter?.synopsis,
                 });
                 if (chapter) {
+                    const preChapter = structuredClone(updatedWorld);
                     updatedWorld.chapters = [...(updatedWorld.chapters || []), chapter];
                     updatedWorld.simSummarizedClock = newClock;
                     // 归档后清空手机里属于这 20 天的私聊/群聊 + 动态互动（已卷进编年史）
@@ -507,7 +607,7 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
                         );
                     }
                     updatedWorld.updatedAt = Date.now();
-                    await DB.saveWorld(updatedWorld);
+                    await commitEpisode(preChapter, updatedWorld, episode, episode);
                     dispatch('world-chapter-done', { worldId: world.id, index, chapterId: chapter.id });
                 }
             } catch (e) {
@@ -517,14 +617,6 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
 
         // ── 4. world_card 注入各成员 1v1 聊天（与彼方 vr_card 同构；sim 模式不进记忆，跳过） ──
         if (entersMemory) {
-            for (const beat of beats) {
-                try {
-                    await injectWorldCard(world, beat, episode.round, storyTime);
-                } catch (e) {
-                    console.error(`[WorldHome] card inject failed for ${beat.charName}:`, e);
-                }
-            }
-
             // 记忆管线（fire-and-forget，逐角色）
             try {
                 const mpEmb = memoryPalaceConfig?.embedding;
@@ -556,12 +648,13 @@ export async function runWorldEpisode(deps: WorldEpisodeDeps): Promise<WorldEpis
  * 单个角色重 roll：只重演某一轮里某个角色这一拍（用于本轮该角色生成失败、或用户想换个写法）。
  * - direction：用户给的「大致重写方向」，没有就完全重写。
  * - 之前是「失败缺这拍」→ 补上后照常落线程/伏笔/关系，真实模式补一张 world_card；
- *   之前已有这拍（用户想换写法）→ 只替换这拍内容，不重复落副作用（避免重复加好感/重复消息）。
+ *   之前已有这拍 → 从本人的关系快照重算，替换该轮本人线程和卡片。
  */
 export async function rerollWorldCharBeat(
     deps: WorldEpisodeDeps & { episodeId: string; charId: string; direction?: string },
 ): Promise<WorldEpisodeResult> {
-    const { world, characters, apiConfig, userProfile, groups, realtimeConfig, episodeId, charId, direction } = deps;
+    const { characters, apiConfig, userProfile, groups, realtimeConfig, episodeId, charId, direction } = deps;
+    const world=structuredClone(deps.world);
     if (running.has(world.id)) return { ok: false, reason: 'busy' };
     const members = world.memberIds.map(id => characters.find(c => c.id === id)).filter(Boolean) as CharacterProfile[];
     const char = members.find(m => m.id === charId);
@@ -575,7 +668,21 @@ export async function rerollWorldCharBeat(
     const episodes = await DB.getWorldEpisodes(world.id, 30);
     const episode = episodes.find(e => e.id === episodeId);
     if (!episode) return { ok: false, reason: 'no-episode' };
+    const current = await DB.getWorld(world.id);
+    if (running.has(world.id) || !current || current.updatedAt!==world.updatedAt || current.storyClock!==episode.round ||
+        episodes[0]?.id!==episodeId) return {ok:false,reason:'stale'};
     const hadBeat = episode.beats.some(b => b.charId === charId);
+    const replay = hadBeat ? await readBeat(beatKey(world.id,episode.round,charId)) : undefined;
+    if (hadBeat && (!replay?.appliedRelationships || replay.episodeId!==episode.id ||
+        JSON.stringify(replay.appliedRelationships)!==JSON.stringify(world.relationships.filter(r=>r.fromId===charId))))
+        return {ok:false,reason:'这一拍缺少可回退的记录或关系已被另行更改'};
+    if (replay) {
+        world.relationships=[...world.relationships.filter(r=>r.fromId!==charId),...structuredClone(replay.previousRelationships)];
+        world.threads?.forEach(t=>{ t.messages=t.messages.filter(m=>m.fromId!==charId || m.round!==episode.round); });
+        world.seeds=world.seeds?.filter(s=>s.charId!==charId || s.round!==episode.round || s.status!=='pending');
+    }
+    if (running.has(world.id)) return {ok:false,reason:'busy'};
+    const pendingDirective = !hadBeat && world.directives?.find(d=>d.charId===charId);
 
     running.add(world.id);
     dispatch('world-episode-start', { worldId: world.id, worldName: world.name, storyTime: episode.storyTime, total: 1 });
@@ -588,10 +695,11 @@ export async function rerollWorldCharBeat(
             ? `此刻在「${world.name}」共同生活的人：${others.join('、')}。\n我对${others.join('、')}的印象、我和${others.join('、')}之间的关系与过往。`
             : undefined;
         const contextLimit = char.contextLimit || 500;
-        const historyMsgs = await DB.getRecentMessagesByCharId(char.id, contextLimit);
+        const historyMsgs = (await DB.getRecentMessagesByCharId(char.id, contextLimit))
+            .filter(m=>!replay || m.metadata?.worldEventId!==replay.id);
         const worldChar = alignCharToWorldClock(world, char);
         const payload = await buildChatRequestPayload({
-            char: worldChar, userProfile, groups, emojis: [], categories: [],
+            char: worldChar, worldId: world.id, userProfile, groups, emojis: [], categories: [],
             historyMsgs, contextLimit, realtimeConfig, recallQueryHint,
             // 同上：独立 API 可能不支持视觉 → 历史图片压平成文本占位
             stripImages: true,
@@ -605,6 +713,7 @@ export async function rerollWorldCharBeat(
             : undefined;
         let turn = buildWorldCharTurn({
             world, char, members, storyTime: episode.storyTime, round: episode.round, lastSummary: prevEp?.summary,
+            directive:pendingDirective || undefined,
             npcScene: episode.npcScene, npcHooks: episode.npcHooks, beatsSoFar: otherBeats,
             recentPosts: collectRecentPosts(prevEp?.beats || [], otherBeats),
             exposures: buildExposures(world, char.id, char.name),
@@ -622,7 +731,8 @@ export async function rerollWorldCharBeat(
                 temperature: 0.95, stream: false,
             }),
         }, 2, 0, { appName: '家园', charId: char.id, charName: char.name, purpose: `重演 · ${world.name}` });
-        const beat = parseCharBeat(data.choices?.[0]?.message?.content || '', char, memberNames, world.npcs.map(n => n.name));
+        if (!data.choices?.[0]?.message?.content?.trim() || data.choices[0].finish_reason==='length') throw Error('本轮未完整返回');
+        const beat = parseCharBeat(data.choices[0].message.content, char, memberNames, world.npcs.map(n => n.name));
         // 重演这一拍同样剔除和最近动态重复的 post
         dropDuplicatePosts(beat, collectRecentPosts(prevEp?.beats || [], otherBeats));
 
@@ -634,34 +744,23 @@ export async function rerollWorldCharBeat(
             failedCharIds: stillFailed.length > 0 ? stillFailed : undefined,
             summary: buildSummary(episode.storyTime, newBeats, episode.npcHooks || []),
         };
-        await DB.saveWorldEpisode(updatedEp);
 
         // 重演会换掉这一拍的动态，但点赞/评论按 `round_charId_idx` 关联——不清掉旧反应，
         // 上一次的评论就会原样挂到新动态上（评论对不上号）。这里把这名角色这一轮的反应全抹掉；
         // 重演不再跑 NPC 引擎，新动态先没有互动也好过挂错评论。
-        let worldDirty = false;
         if (world.feedReactions) {
             const prefix = `${episode.round}_${charId}_`;
             const kept = Object.fromEntries(Object.entries(world.feedReactions).filter(([k]) => !k.startsWith(prefix)));
             if (Object.keys(kept).length !== Object.keys(world.feedReactions).length) {
                 world.feedReactions = kept;
-                worldDirty = true;
             }
         }
 
-        // 仅当之前是「失败缺这拍」时补副作用，避免对已有拍重复加好感/重复消息
-        if (!hadBeat) {
-            applyBeatToThreads(world, beat, members, episode.round, episode.storyTime);
-            collectSeeds(world, beat, episode.round, episode.storyTime);
-            applyRelationshipDeltas(world, [beat], members);
-            worldDirty = true;
-            if (world.timeMode !== 'sim' && world.injectToChat !== false) {
-                try { await injectWorldCard(world, beat, episode.round, episode.storyTime); } catch { /* ignore */ }
-            }
-        }
-        if (worldDirty) {
-            await DB.saveWorld({ ...world, threads: world.threads, seeds: world.seeds, relationships: world.relationships, feedReactions: world.feedReactions, updatedAt: Date.now() });
-        }
+        applyBeatToThreads(world,beat,members,episode.round,episode.storyTime);
+        collectSeeds(world,beat,episode.round,episode.storyTime);
+        applyRelationshipDeltas(world,[beat],members);
+        if (pendingDirective) world.directives=world.directives?.filter(d=>d.id!==pendingDirective.id);
+        await commitEpisode(current,world,updatedEp,episode,beat,replay);
         dispatch('world-episode-done', { worldId: world.id, episodeId: updatedEp.id, storyTime: episode.storyTime, round: episode.round });
         return { ok: true, episode: updatedEp };
     } catch (err) {

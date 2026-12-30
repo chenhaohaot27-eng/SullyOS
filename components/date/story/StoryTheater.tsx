@@ -19,7 +19,8 @@ import {
     downloadStoryPreset,
     normalizeStoryTheater,
     parseStoryTheaterPreset,
-    dedupeTheaterWorldbooks,
+    resolveTheaterBookSelection,
+    theaterBooksAfterCastChange,
     resolveStoryTheaterMask,
     storyTheaterThreadId,
     withBuiltInStoryPresets,
@@ -108,7 +109,8 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
     const saveEntry = useCallback(async (next: StoryTheaterEntry) => {
         // 分组快照：新建/编辑保存时，若参与角色全部同组则固化 characterGroupId（之后换组不改写）
         const snapshotted = snapshotStoryCharacterGroupId(next, characters, characterGroups);
-        const normalized = normalizeStoryTheater(snapshotted);
+        const normalized = normalizeStoryTheater({ ...snapshotted, groupFrozen:true,
+            ...resolveTheaterBookSelection(next, characters.filter(c => next.characterIds.includes(c.id))) });
         await DB.saveStoryTheater(normalized);
         setEntries(current => [normalized, ...current.filter(item => item.id !== normalized.id)].sort((a, b) => b.updatedAt - a.updatedAt));
         setActiveEntry(normalized);
@@ -118,7 +120,8 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
     const persistEntryInSession = useCallback(async (next: StoryTheaterEntry) => {
         // 旧剧情在会话里再次落库时补写分组快照（已写入的保持不变）
         const snapshotted = snapshotStoryCharacterGroupId(next, characters, characterGroups);
-        const normalized = normalizeStoryTheater(snapshotted);
+        const normalized = normalizeStoryTheater({ ...snapshotted, groupFrozen:true,
+            ...resolveTheaterBookSelection(next, characters.filter(c => next.characterIds.includes(c.id))) });
         await DB.saveStoryTheater(normalized);
         setActiveEntry(normalized);
         setEntries(current => [normalized, ...current.filter(item => item.id !== normalized.id)].sort((a, b) => b.updatedAt - a.updatedAt));
@@ -192,8 +195,6 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
             const characterIds = selection.type === 'character'
                 ? current.characterIds.filter(id => id !== selection.id)
                 : current.characterIds;
-            const remainingActors = characters.filter(char => characterIds.includes(char.id));
-            const validBookIds = new Set(dedupeTheaterWorldbooks(remainingActors).map(book => book.id));
             const characterMemoryDates = { ...current.characterMemoryDates };
             const characterContextLimits = { ...current.characterContextLimits };
             if (selection.type === 'character') {
@@ -207,7 +208,7 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
                 ...current,
                 mask: selection,
                 characterIds,
-                selectedWorldbookIds: current.selectedWorldbookIds.filter(id => validBookIds.has(id)),
+                ...theaterBooksAfterCastChange(current, characters, characterIds),
                 characterMemoryDates,
                 characterContextLimits,
                 updatedAt: Date.now(),
@@ -260,7 +261,10 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
     if (view === 'session' && activeEntry) {
         const preset = presets.find(item => item.id === activeEntry.presetId) || BUILTIN_NIGHT_SCREENING_PRESET;
         const hasVectorArchive = (!activeEntry.writesToCharacterMemory && activeEntry.archiveStrategy === 'vector') || activeEntry.archives.some(archive => archive.strategy === 'vector');
-        return <StoryTheaterSession entry={activeEntry} preset={preset} masks={masks} onBack={() => { setActiveEntry(null); setView('list'); }} onEdit={() => void openEntryEditor(activeEntry)} onOpenVectorMemory={hasVectorArchive ? () => setView('vectors') : undefined} onEntryChange={persistEntryInSession} />;
+        return <StoryTheaterSession key={activeEntry.id} entry={activeEntry} onCommitted={next => {
+            setEntries(current => [next, ...current.filter(item => item.id !== next.id)]);
+            setActiveEntry(current => current?.id === activeEntry.id ? next : current);
+        }} preset={preset} masks={masks} onBack={() => { setActiveEntry(null); setView('list'); }} onEdit={() => void openEntryEditor(activeEntry)} onOpenVectorMemory={hasVectorArchive ? () => setView('vectors') : undefined} onEntryChange={persistEntryInSession} />;
     }
 
     return <div className='h-full w-full flex flex-col bg-stone-100 text-slate-800'>
@@ -306,7 +310,8 @@ const StoryTheaterContent: React.FC<Props> = ({ onSwitchCompanion, onClose, laun
                         const vectorEnabled = item.archiveStrategy === 'vector' && !item.writesToCharacterMemory;
                         const hasVectorArchive = vectorEnabled || item.archives.some(archive => archive.strategy === 'vector');
                         return <div key={item.id} className='w-full py-5 flex items-center gap-2'>
-                            <button onClick={() => { setActiveEntry(item); setView('session'); }} className='min-w-0 flex-1 flex items-center gap-4 text-left'>
+                            <button onClick={() => { setActiveEntry({ ...snapshotStoryCharacterGroupId(item, characters, characterGroups), groupFrozen:true,
+                                ...resolveTheaterBookSelection(item, cast) }); setView('session'); }} className='min-w-0 flex-1 flex items-center gap-4 text-left'>
                                 <div className='flex -space-x-2'>{mask.avatar ? <img src={mask.avatar} alt='' className='w-10 h-10 rounded-full object-cover border-2 border-slate-800 relative z-10' /> : <span className='w-10 h-10 rounded-full bg-slate-800 text-white grid place-items-center border-2 border-slate-800 relative z-10 text-xs font-serif'>{mask.name.slice(0, 1)}</span>}{cast.slice(0, 2).map(char => <img key={char.id} src={char.avatar} alt='' className='w-10 h-10 rounded-full object-cover border-2 border-stone-100' />)}{cast.length === 0 && <span className='w-10 h-10 rounded-full bg-slate-200 grid place-items-center'><UsersThree size={18} /></span>}</div>
                                 <div className='min-w-0 flex-1'><h3 className='font-serif font-semibold truncate'>{item.title}</h3><p className='mt-1 text-[10px] text-slate-400 truncate'>{youLabel} · 角色：{cast.map(char => char.name).join('、') || '暂无'} · {item.writesToCharacterMemory ? '进入角色记忆' : vectorEnabled ? '独立向量剧场' : '独立事件盒'}</p></div>
                                 <time className='text-[9px] text-slate-400'>{new Date(item.updatedAt).toLocaleDateString()}</time>

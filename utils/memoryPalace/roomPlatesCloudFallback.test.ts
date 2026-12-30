@@ -22,7 +22,7 @@ const { plateCloudGate, submitPlateConsolidation, readPlateJobInFlight, safeFetc
 vi.mock('./roomPlateCloud', () => ({ plateCloudGate, submitPlateConsolidation, readPlateJobInFlight }));
 vi.mock('../safeApi', () => ({ safeFetchJson }));
 // 身份上下文那段拿不到就裸跑（源码里是 try/catch），这里给个空的省得去碰 IndexedDB。
-vi.mock('../db', () => ({ DB: { getAllCharacters: async () => [], getUserProfile: async () => null } }));
+vi.mock('../db', () => ({ DB: { getCharacter: async () => undefined, getUserProfile: async () => null } }));
 vi.mock('../context', () => ({ ContextBuilder: { buildCoreContext: () => '' } }));
 
 const savedPlates: Array<{ room: string; entries: Array<{ text: string }> }> = [];

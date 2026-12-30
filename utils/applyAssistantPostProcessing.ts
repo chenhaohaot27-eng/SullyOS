@@ -443,6 +443,7 @@ export interface PostProcessCtx {
      * 在线送达 vs 离线补收的判定见 activeMsgRuntime.resolveInboxPersistTimestamp。
      */
     messageTimestamp?: number;
+    persistLocalMessage?: typeof DB.saveMessage;
     /**
      * Phase 3 礼物回应（GIFT_REACT）：非空时本轮允许模型结构化评价这一个礼物。
      * 由 utils/giftChatBridge.triggerGiftReaction 传入；普通聊天轮次不传——
@@ -490,7 +491,7 @@ export async function applyAssistantPostProcessing(
     // 正文 / 表情 / 卡片 / 系统提示时间戳一致；没传则维持 DB.saveMessage 默认（写库当刻）。
     // 全函数落库一律走这里，别直接调 DB.saveMessage——漏一处就会出现气泡时间戳互相打架。
     const persistMessage: typeof DB.saveMessage = (msg) =>
-        DB.saveMessage(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
+        (ctx.persistLocalMessage ?? DB.saveMessage)(messageTimestamp != null ? { ...msg, timestamp: messageTimestamp } : msg);
     const {
         setMessages,
         addToast,

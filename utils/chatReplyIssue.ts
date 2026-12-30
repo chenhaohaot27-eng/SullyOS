@@ -1,7 +1,17 @@
 import type { Message } from '../types';
 
 // Only fixed labels cross into the banner. Never surface provider bodies, keys or chat text.
-const labels = {
+export const labels = {
+    REMOTE_EDIT: '当前云端回复无法安全替换原稿，已保留原回复，未发送重写请求。',
+    STALE: '场次或任务已变更，旧回复未写入。',
+    LOCAL_ATTACHMENT: '本轮附件过大，尚未发出。请缩小图片或移除部分附件。',
+    LOCAL_SIZE: '精简历史后请求体仍过大，尚未发出。请检查附件和长文。',
+    LOCAL_CONTEXT: '预计输入和输出预留超过上限，尚未发出。请精简设定或减少输出预留。',
+    EXTERNAL: '接口无法下载外链文件，请检查图片权限或改用本地图片。',
+    QUOTA: '本次请求被拒绝，请检查接口余额或配额。',
+    PENDING: '请求已发出，结果尚未确认。请先查看进度，避免重复发送。',
+    SAVE: '回复已收到，暂时没存好。请重试保存。',
+    ARCHIVE: '有一段记忆尚未整理，聊天可继续。请稍后补整理。',
     CONTEXT: '本次输入超过模型的上下文上限。',
     SIZE: '请求内容过大，可能包含较长的历史或附件。',
     OUTPUT: '模型用尽输出额度，未返回正文。',
@@ -23,6 +33,9 @@ export type ReplyStage = 'PREPARE' | 'REQUEST' | 'PROCESS' | 'CLOUD';
 export function classifyReplyError(error: unknown, fallback: ReplyStage): ReplyIssueCode {
     const e = error as { name?: string; code?: string; status?: number; message?: string } | null;
     const detail = [e?.code, e?.name, e?.status, e?.message ?? (typeof error === 'string' ? error : '')].join(' ');
+    if (e?.message && ['LOCAL_ATTACHMENT','LOCAL_SIZE','LOCAL_CONTEXT','PENDING','SAVE','ARCHIVE','STALE','EMPTY'].includes(e.message)) return e.message as ReplyIssueCode;
+    if (/(?:image|file|外链|图片|download|fetch url).{0,180}(?:403|forbidden|access denied)|403.{0,180}(?:image|download|外链|图片)/i.test(detail)) return 'EXTERNAL';
+    if (/insufficient_quota|insufficient balance|credit balance|余额不足|额度不足/i.test(detail)) return 'QUOTA';
     if (/QuotaExceededError|存储空间不足/i.test(detail)) return 'STORAGE';
     if (/LLM_REPLY_BOUNDARY|无法可靠分离思考/.test(detail)) return 'BOUNDARY';
     if (/输出\s*token\s*上限|output token limit/i.test(detail)) return 'OUTPUT';
@@ -30,7 +43,7 @@ export function classifyReplyError(error: unknown, fallback: ReplyStage): ReplyI
     if (/\b413\b|(?:request|payload|entity|body).{0,24}too large|请求体过大|invalid string length/i.test(detail)) return 'SIZE';
     if (/\b(?:401|403)\b|invalid_api_key/i.test(detail)) return 'AUTH';
     if (/\b429\b|rate_limit_exceeded|insufficient_quota/i.test(detail)) return 'RATE';
-    if (/failed to fetch|load failed|networkerror|timed? ?out|超时|网络连接中断/i.test(detail)) return 'NETWORK';
+    if (/interrupted|断流|failed to fetch|load failed|networkerror|timed? ?out|超时|网络连接中断/i.test(detail)) return 'NETWORK';
     return fallback;
 }
 

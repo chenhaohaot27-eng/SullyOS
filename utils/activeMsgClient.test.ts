@@ -82,7 +82,8 @@ const clientWith = (impl: any) => ({ putClientState: impl } as any);
 
 // 假时钟：重试退避是真的 setTimeout（400ms + 1200ms），实测跑满 4s。
 // 用 advanceTimersByTimeAsync 把等待推掉，测的还是同一段逻辑。
-beforeEach(() => { vi.useFakeTimers(); });
+// fake-indexeddb 通过 setImmediate 完成事务，不能把读角色存档的回调也冻结。
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date','setTimeout','clearTimeout','setInterval','clearInterval'] }); });
 afterEach(() => { vi.useRealTimers(); });
 
 /** 起 promise + 把退避时钟推完，返回 promise 供断言。 */
@@ -938,6 +939,13 @@ describe('buildFirePack 的时区参照系与模板（①）', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   const pack = (char: any) => buildFirePack(char, user, [], undefined, { all: [], categories: [] });
+
+  it('后台模板不复用上次前台召回或门牌', async () => {
+    const actor = baseChar({ memoryPalaceInjection:'OLD_PRIVATE', roomPlatesInjection:'OLD_ROOM' });
+    await pack(actor);
+    expect(systemPromptSpy.mock.calls[0][0]).toMatchObject({ memoryPalaceInjection:'', roomPlatesInjection:'' });
+    expect(actor.memoryPalaceInjection).toBe('OLD_PRIVATE');
+  });
 
   it('角色开了自定义时区 → tzId 用角色的', async () => {
     const out = await pack(baseChar({ customTimezoneEnabled: true, customTimezone: 'Asia/Tokyo' }));

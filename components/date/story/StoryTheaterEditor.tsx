@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { ArrowLeft, DownloadSimple, LockSimple, UploadSimple, UserCircle } from '@phosphor-icons/react';
 import type { CharacterProfile, StoryTheaterEntry, StoryTheaterMask, StoryTheaterPreset, UserProfile } from '../../../types';
-import { dedupeTheaterWorldbooks, downloadStoryPreset, estimateStoryTokens, getPresetPromptStats, resolveStoryPresetDocument, resolveStoryTheaterMask } from '../../../utils/storyTheater';
+import { dedupeTheaterWorldbooks, downloadStoryPreset, estimateStoryTokens, getPresetPromptStats, resolveStoryPresetDocument, resolveStoryTheaterMask, theaterBooksAfterCastChange, resolveTheaterBookSelection } from '../../../utils/storyTheater';
 
 interface Props {
     initial: StoryTheaterEntry;
@@ -25,7 +25,10 @@ const localDateTime = (timestamp = Date.now()): string => {
 const Toggle: React.FC<{ value: boolean; onChange: (value: boolean) => void; label?: string }> = ({ value, onChange, label }) => <button type='button' aria-label={label} aria-pressed={value} onClick={() => onChange(!value)} className={`w-11 h-6 shrink-0 rounded-full p-1 transition-colors ${value ? 'bg-violet-600' : 'bg-slate-200'}`}><span className={`block w-4 h-4 rounded-full bg-white transition-transform ${value ? 'translate-x-5' : ''}`} /></button>;
 
 const StoryTheaterEditor: React.FC<Props> = ({ initial, characters, user, masks, maskLocked, presets, onCancel, onSave, onImportPreset, onEditPreset, onOpenMaskBox }) => {
-    const [draft, setDraft] = useState<StoryTheaterEntry>({ ...initial });
+    const [draft, setDraft] = useState<StoryTheaterEntry>(() => ({
+        ...initial,
+        ...resolveTheaterBookSelection(initial, characters.filter(c => initial.characterIds.includes(c.id))),
+    }));
     const [saving, setSaving] = useState(false);
     const fileInput = useRef<HTMLInputElement>(null);
     const actors = useMemo(() => characters.filter(char => draft.characterIds.includes(char.id)), [characters, draft.characterIds]);
@@ -35,7 +38,20 @@ const StoryTheaterEditor: React.FC<Props> = ({ initial, characters, user, masks,
         if (draft.mask?.type === 'character') participantIds.add(draft.mask.id);
         return characters.filter(char => participantIds.has(char.id));
     }, [characters, draft.characterIds, draft.mask]);
-    const books = useMemo(() => dedupeTheaterWorldbooks(actors), [actors]);
+    const books = useMemo(() => draft.storyBooks ?? dedupeTheaterWorldbooks(actors), [actors,draft.storyBooks]);
+    const personalOwners = useMemo(() => {
+        const byId = new Map(books.map(book => [book.id, book]));
+        const owners = new Map<string, string>();
+        for (const actor of actors) {
+            for (const item of actor.mountedWorldbooks || []) {
+                const book = byId.get(item.id);
+                if (book && !owners.has(item.id) && item.title === book.title && item.content === book.content) {
+                    owners.set(item.id, actor.name);
+                }
+            }
+        }
+        return owners;
+    }, [actors, books]);
     const preset = presets.find(item => item.id === draft.presetId) || presets[0] || null;
     const effectivePreset = preset ? { ...preset, document: resolveStoryPresetDocument(preset, draft.presetOverride) } : null;
     const presetStats = getPresetPromptStats(effectivePreset);
@@ -44,12 +60,10 @@ const StoryTheaterEditor: React.FC<Props> = ({ initial, characters, user, masks,
     const toggleCharacter = (char: CharacterProfile) => setDraft(current => {
         const adding = !current.characterIds.includes(char.id);
         const characterIds = adding ? [...current.characterIds, char.id] : current.characterIds.filter(id => id !== char.id);
-        const remaining = characters.filter(item => characterIds.includes(item.id));
-        const validBooks = new Set(dedupeTheaterWorldbooks(remaining).map(book => book.id));
         return {
             ...current,
             characterIds,
-            selectedWorldbookIds: adding ? Array.from(new Set([...current.selectedWorldbookIds, ...(char.mountedWorldbooks || []).map(book => book.id)])) : current.selectedWorldbookIds.filter(id => validBooks.has(id)),
+            ...theaterBooksAfterCastChange(current, characters, characterIds),
             characterMemoryDates: { ...current.characterMemoryDates, ...(adding && !current.characterMemoryDates[char.id] ? { [char.id]: localDateTime() } : {}) },
             characterContextLimits: { ...current.characterContextLimits, ...(adding && !current.characterContextLimits[char.id] ? { [char.id]: 100 } : {}) },
             updatedAt: Date.now(),
@@ -119,8 +133,32 @@ const StoryTheaterEditor: React.FC<Props> = ({ initial, characters, user, masks,
                 </div>}
             </section>
             <section className='pt-6 border-t border-slate-200'>
-                <div className='text-[9px] tracking-[.22em] uppercase font-bold text-violet-500'>04 / Lore</div><h2 className='mt-1 text-lg font-semibold'>世界书沙盒</h2><p className='text-[10px] text-slate-500'>从角色挂载项同步并去重；勾选只属于本剧情。</p>
-                <div className='mt-3 divide-y divide-slate-100 border-y border-slate-200'>{books.length === 0 ? <div className='py-6 text-center text-xs text-slate-400'>所选角色没有挂载世界书</div> : books.map(book => { const selected = draft.selectedWorldbookIds.includes(book.id); return <button key={book.id} onClick={() => update('selectedWorldbookIds', selected ? draft.selectedWorldbookIds.filter(id => id !== book.id) : [...draft.selectedWorldbookIds, book.id])} className='w-full py-3 flex items-center gap-3 text-left'><span className={`w-4 h-4 rounded border text-[10px] text-center text-white ${selected ? 'bg-violet-600 border-violet-600' : 'border-slate-300'}`}>{selected ? '✓' : ''}</span><span className='min-w-0'><span className='block text-xs font-semibold truncate'>{book.title}</span><span className='block text-[9px] text-slate-400'>{book.category || '未分类'}</span></span></button>; })}</div>
+                <div className='text-[9px] tracking-[.22em] uppercase font-bold text-violet-500'>04 / Lore</div>
+                <h2 className='mt-1 text-lg font-semibold'>世界书沙盒</h2>
+                <p className='text-[11px] leading-5 text-slate-500'>勾选后，正文可进入本剧情所有角色共用的提示，包括后来加入的角色。取消勾选不影响原挂载。更换演员导致版本变化时，请重新选择。</p>
+                {!!draft.pendingWorldbookIds?.length && <div className='mt-2 text-xs text-amber-800' role='status'>
+                    旧稿中有 {draft.pendingWorldbookIds.length} 项无法确认原版本，暂不共享。可重新勾选当前版本，或
+                    <button type='button' className='underline' onClick={() => update('pendingWorldbookIds', [])}>忽略待核对项</button>。
+                </div>}
+                <div className='mt-3 divide-y divide-slate-100 border-y border-slate-200'>
+                    {books.length === 0 ? <div className='py-6 text-center text-xs text-slate-400'>所选角色没有挂载世界书</div> : books.map(book => {
+                        const selected = draft.selectedWorldbookIds.includes(book.id);
+                        const owner = personalOwners.get(book.id);
+                        return <button key={book.id} type='button' aria-pressed={selected}
+                            onClick={() => setDraft(current => ({
+                                ...current, updatedAt: Date.now(),
+                                selectedWorldbookIds: selected ? current.selectedWorldbookIds.filter(id => id !== book.id) : [...current.selectedWorldbookIds, book.id],
+                                pendingWorldbookIds: current.pendingWorldbookIds?.filter(id => id !== book.id),
+                            }))}
+                            className='w-full py-3 flex items-center gap-3 text-left'>
+                            <span className={`w-4 h-4 rounded border text-[10px] text-center text-white ${selected ? 'bg-violet-600 border-violet-600' : 'border-slate-300'}`}>{selected ? '✓' : ''}</span>
+                            <span className='min-w-0'>
+                                <span className='block text-xs font-semibold truncate'>{book.title}{draft.pendingWorldbookIds?.includes(book.id) && ' · 待核对'}</span>
+                                <span className='block text-[10px] text-slate-500'>{owner ? `${owner}的个人挂载` : draft.storyBooks ? '剧情快照' : '分组挂载'} · {book.category || '未分类'}</span>
+                            </span>
+                        </button>;
+                    })}
+                </div>
             </section>
             <section className='pt-6 border-t border-slate-200'>
                 <div className='text-[9px] tracking-[.22em] uppercase font-bold text-violet-500'>05 / Preset</div><h2 className='mt-1 text-lg font-semibold'>装载剧情预设</h2><p className='text-[10px] text-slate-500'>只接受糯米机原生 sullyos.story-preset；内置预设复制后可编辑。</p>

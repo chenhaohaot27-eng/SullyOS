@@ -105,3 +105,36 @@ describe('committed deletion and consistency', () => {
         expect((await DB.exportFullData()).dateDeletionLedger?.[0].messageIds).toContain(1);
     });
 });
+it.each([
+    ['按日期',{view:'date',anchorIds:[2]},[2,3]],
+    ['按次',{view:'encounter',anchorIds:[2]},[1,2]],
+    ['多选',{messageIds:[1,3,4,5]},[1,3]],
+    ['按条',{messageIds:[1]},[1]],
+] as const)('02-06 %s删除后旧包不可恢复，其他角色与海螺快照原样保留',async(_,choice,expected)=>{
+    const data=rows();
+    const favorite={id:'mfav-1',charId:'a',sourceMessageId:1,content:'海螺快照'};
+    data.message_favorites=[favorite];
+    await seed(data);
+    const selection='messageIds' in choice ? {messageIds:[...choice.messageIds]} : {view:choice.view,anchorIds:[...choice.anchorIds]};
+    const plan=await previewDateDeletion('a',selection);
+    expect(plan.messageIds.slice().sort()).toEqual(expected);
+    await deleteDateHistory(plan,selection);
+    await expect(DB.importFullData({messages:data.messages,messageFavorites:[favorite]} as any)).rejects.toThrow('写入前停止');
+    expect(await DB.getRawStoreData('message_favorites')).toEqual([favorite]);
+    expect((await DB.getRawStoreData('messages')).map(m=>m.id).sort()).toEqual([1,2,3,4,5].filter(n=>!(expected as readonly number[]).includes(n)));
+});
+it('02-06 缺来源的混合记录只供核对，不得从同号群消息补正文或保留过期向量',async()=>{
+    const data=rows();
+    data.messages[1].groupId='group';
+    data.memory_nodes[1].content='原来的私密标记';
+    data.memory_vectors=[{memoryId:'mixed',charId:'a',vector:[1],dimensions:1}];
+    await seed(data);
+    const choice={messageIds:[1]};
+    await deleteDateHistory(await previewDateDeletion('a',choice),choice);
+    const node=await MemoryNodeDB.getById('mixed');
+    expect(node?.reviewOriginal).toBe('原来的私密标记');
+    expect(node?.content).not.toContain('原来的私密标记');
+    expect(node?.content).not.toContain('消息2');
+    expect(await DB.getRawStoreData('memory_vectors')).toHaveLength(0);
+    expect((await readDeletionLedger('a'))?.remotePending).toContain('mixed');
+});

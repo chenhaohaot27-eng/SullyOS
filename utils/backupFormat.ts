@@ -44,6 +44,7 @@ export interface VectorIndexEntry {
 }
 
 export interface BackupManifest {
+    binaryCount?: number;
     formatVersion: number;
     mode?: string;
     createdAt?: number;
@@ -98,6 +99,55 @@ export interface WriteV2Options {
     prewrittenStores?: Record<string, { parts: number; count: number }>;
 }
 
+// v3 retains v2 shards, with binary sidecars. Old clients must reject the
+// manifest instead of treating a JSON descriptor as playable audio.
+const binaryCounts = new WeakMap<ZipFileWriter, number>();
+async function digest(bytes: Uint8Array) {
+    const hash = await crypto.subtle.digest('SHA-256', bytes as BufferSource);
+    return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+}
+async function packAudio(zip: ZipFileWriter, item: any) {
+    const blob = item?.data?.blob;
+    if (!(blob instanceof Blob)) return item;
+    if (!blob.size || !item.id) throw new Error('空音频或缺少资产编号，已停止导出');
+    const index = binaryCounts.get(zip) ?? 0;
+    const file = 'binary/' + index + '.bin';
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const binary = { file, id: item.id, size: blob.size, type: blob.type, sha256: await digest(bytes) };
+    zip.file(file, bytes, { compression: 'STORE' });
+    binaryCounts.set(zip, index + 1);
+    return { ...item, data: { ...item.data, blob: undefined, binary } };
+}
+
+async function unpackAudio(zip: ZipFileReader, manifest: BackupManifest, data: Record<string, any>) {
+    const seen = new Set<string>();
+    const ids = new Set<string>();
+    for (const item of data.assets ?? []) {
+        const info = item?.data?.binary;
+        if (!info) continue;
+        const entry = zip.file(info.file);
+        if (!entry || !/^binary\/\d+\.bin$/.test(info.file) || seen.has(info.file) || info.id !== item.id || ids.has(item.id)) {
+            throw new Error('音频缺失或引用异常：' + item.id);
+        }
+        const bytes = await entry.async('uint8array');
+        if (!bytes.length || bytes.length !== info.size || await digest(bytes) !== info.sha256) {
+            throw new Error('音频校验失败：' + item.id);
+        }
+        seen.add(info.file);
+        ids.add(item.id);
+        item.data.blob = new Blob([bytes as BlobPart], { type: info.type });
+        delete item.data.binary;
+    }
+    if (manifest.formatVersion === 3 && seen.size !== manifest.binaryCount) throw new Error('二进制文件数量不匹配');
+    for (const f of data.messageFavorites ?? []) {
+        if (f.favoriteType !== 'voice' || f.metadataSnapshot?.lazySynth || f.metadataSnapshot?.originalUnavailable) continue;
+        if (!ids.has(f.mediaRef)) {
+            if (manifest.formatVersion === 3 && manifest.mode !== 'text_only') throw new Error('收藏缺少原声：' + f.id);
+            f.metadataSnapshot = { ...f.metadataSnapshot, mediaPending: true };
+        }
+    }
+}
+
 export interface V2ArrayFieldWriter {
     /** 同步追加，供单个 IndexedDB 游标事务内使用；不能在事务回调里 await。 */
     appendSync(items: any[]): void;
@@ -137,6 +187,7 @@ export function createV2ArrayFieldWriter(
         if (finished) throw new Error(`备份分片 ${field} 已结束，不能继续写入。`);
         let s: string;
         try {
+            if (field === 'assets' && item?.data?.blob instanceof Blob) throw new Error('二进制资产必须异步写入');
             s = JSON.stringify(item);
         } catch (e: any) {
             throw new Error(`备份序列化失败（${field} 第 ${inputIndex} 条）：${e?.message || e}`);
@@ -166,7 +217,7 @@ export function createV2ArrayFieldWriter(
 
     const append = async (items: any[]) => {
         for (const item of items) {
-            const flushes = pushOne(item);
+            const flushes = pushOne(field === 'assets' ? await packAudio(zip, item) : item);
             if (flushes > 0 && onYield) await onYield();
         }
     };
@@ -237,7 +288,8 @@ export async function writeV2Backup(
     }
 
     const manifest: BackupManifest = {
-        formatVersion: BACKUP_FORMAT_VERSION,
+        formatVersion: binaryCounts.has(zip) ? 3 : BACKUP_FORMAT_VERSION,
+        binaryCount: binaryCounts.get(zip),
         mode: options.mode,
         createdAt: options.createdAt,
         stores: manifestStores,
@@ -274,9 +326,9 @@ export async function assembleV2Backup(
     if (!manifest || typeof manifest !== 'object') {
         throw new Error('损坏的备份包：manifest.json 无法解析。');
     }
-    if (manifest.formatVersion !== BACKUP_FORMAT_VERSION) {
+    if (manifest.formatVersion !== BACKUP_FORMAT_VERSION && !(manifest.formatVersion === 3 && Number.isSafeInteger(manifest.binaryCount) && manifest.binaryCount! > 0)) {
         throw new Error(
-            `不支持的备份格式版本：${manifest.formatVersion}（本版本只能导入 formatVersion ` +
+            `不支持的备份格式版本：${manifest.formatVersion}（本版本支持带二进制清单的 v3 和 formatVersion ` +
             `${BACKUP_FORMAT_VERSION} 的备份），已中止导入（数据未改动）。`,
         );
     }
@@ -290,12 +342,16 @@ export async function assembleV2Backup(
         throw new Error('损坏的备份包：metadata.json 解析失败，已中止导入（数据未改动）。');
     }
 
-    const stores = manifest.stores || {};
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !manifest.stores ||
+        typeof manifest.stores !== 'object' || Array.isArray(manifest.stores)) throw new Error('备份清单或元数据无效');
+    const stores = manifest.stores;
     const fields = Object.keys(stores);
 
     // 先一遍校验所有声明的分片文件都在（缺则 abort，此时还没拼任何数据、DB 未动）
     for (const field of fields) {
-        const { parts } = stores[field];
+        const { parts, count } = stores[field];
+        if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(field) || field in data || !Number.isSafeInteger(parts) ||
+            !Number.isSafeInteger(count) || parts < 0 || count < 0 || parts > count) throw new Error('备份分片清单无效');
         for (let p = 0; p < parts; p++) {
             const name = shardFileName(field, p);
             if (!zip.file(name)) {
@@ -382,5 +438,6 @@ export async function assembleV2Backup(
         options.onShardProgress?.('memoryVectors', fields.length, fields.length + 1);
     }
 
+    await unpackAudio(zip, manifest, data);
     return data;
 }

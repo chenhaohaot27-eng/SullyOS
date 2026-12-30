@@ -11,7 +11,7 @@ import {
     isSameCoreModel,
     isFixedPromptBlockLabel,
     setApiRequestCaptureArmed,
-    summarizeApiRequestCaptureDuplicates,
+    summarizeApiRequestCaptureDuplicates, summarizeUsage,
 } from '../../utils/apiCallLog';
 import type {
     ApiCallLogEntry,
@@ -199,9 +199,7 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
             />
 
             {entries.length > 0 && (() => {
-                const totalTok = entries.reduce((s, e) => s + (e.totalTokens ?? 0), 0);
-                const promptTok = entries.reduce((s, e) => s + (e.promptTokens ?? 0), 0);
-                const compTok = entries.reduce((s, e) => s + (e.completionTokens ?? 0), 0);
+                const {total:totalTok,input:promptTok,output:compTok,unknown}=summarizeUsage(entries);
                 const fmt = (n: number) => n.toLocaleString('en-US');
                 return (
                     <div className="mb-3 rounded-2xl bg-primary/5 border border-primary/15 px-4 py-3 flex items-center justify-around text-center">
@@ -211,7 +209,7 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
                         </div>
                         <div className="w-px h-7 bg-slate-200" />
                         <div>
-                            <div className="text-[10px] text-slate-400">总 Token</div>
+                            <div className="text-[10px] text-slate-400">已报告 Token{unknown>0 && <span className="block">{unknown} 次缺失或不完整</span>}</div>
                             <div className="text-sm font-bold text-primary">{fmt(totalTok)}</div>
                         </div>
                         <div className="w-px h-7 bg-slate-200" />
@@ -308,6 +306,10 @@ const ApiCallLogModal: React.FC<ApiCallLogModalProps> = ({ isOpen, onClose }) =>
                                     {e.finishReason && ['length', 'max_tokens', 'max_output_tokens', 'stream_incomplete'].includes(e.finishReason) && (
                                         <p className="text-amber-600">{e.finishReason === 'stream_incomplete' ? '连接提前结束' : '达到输出 Token 上限'}</p>
                                     )}
+                                    {e.interactionId && expandedId===e.id && (()=>{
+                                        const agg=summarizeUsage(entries.filter(x=>x.interactionId===e.interactionId));
+                                        return <p className="text-[10px] text-slate-500">本次互动已记录 {agg.calls} 次调用，已报 {agg.total} Token，用量不完整 {agg.unknown} 次，失败 {agg.failed} 次</p>;
+                                    })()}
                                     {(e.totalTokens != null || e.promptTokens != null || e.completionTokens != null) && (
                                         <div className="col-span-2 flex items-baseline gap-1.5 min-w-0">
                                             <span className="text-[10px] text-slate-400 shrink-0">Token</span>

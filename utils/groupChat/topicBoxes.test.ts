@@ -40,7 +40,9 @@ describe('群公共话题盒批处理', () => {
     });
 
     it('话题盒上下文只包含共享总结，不展开旧原文', () => {
-        const batch = messages(3);
+        const unknown = makeGroupTopicBox(group, messages(3), '旧标题', '名单不明');
+        expect(buildGroupTopicContext({...group,topicBoxes:[unknown]})).toBe('');
+        const batch = messages(3).map(m => ({ ...m, metadata:{groupAudience:['a','b']} }));
         const box = makeGroupTopicBox(group, batch, '一起聊旅行', 'A和B商量了周末出行。');
         const text = buildGroupTopicContext({ ...group, topicBoxes: [box] });
         expect(text).toContain('公共话题盒');

@@ -176,12 +176,12 @@ describe('getEmbeddings 批量 400 自动降级为逐条', () => {
             .rejects.toThrow(/第 1\/2 条.*正常文本/s);
     });
 
-    it('5xx 仍然重试一次后成功', async () => {
+    it('明确限流后有界重试一次', async () => {
         let calls = 0;
         global.fetch = vi.fn(async (_url: any, init: any) => {
             calls++;
             if (calls === 1) {
-                return { ok: false, status: 500, text: async () => 'oops' } as any;
+                return { ok: false, status: 429, text: async () => 'oops' } as any;
             }
             const input: string[] = JSON.parse(init.body as string).input;
             return {

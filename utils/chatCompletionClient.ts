@@ -1,3 +1,4 @@
+import { fitRequest, requestLimits, type RequestLimits } from './requestBudget';
 import { tokenmarketTurns } from './tokenmarketSignatureRecovery';
 import { finalizeReply, frameReplyMessages, ReplyBoundaryError } from './replyBoundary';
 import { bindPeek } from './peekDiagnostics';
@@ -9,6 +10,7 @@ import { safeFetchJson, type StreamHooks } from './safeApi';
 import { assertCompletionDelivered, completionOutcome } from './completionOutcome';
 
 export interface ChatCompletionOptions {
+  limits?: RequestLimits;
   signal?: AbortSignal;
   streamHooks?: StreamHooks;
   /** 仅供单元测试或受控运行环境注入；产品路径默认使用 global fetch。 */
@@ -78,11 +80,14 @@ export async function completeChat(
   openAiShapedBody: Record<string, any>,
   options: ChatCompletionOptions = {},
 ): Promise<any> {
-  const body: Record<string, any> = { ...openAiShapedBody, model: openAiShapedBody.model || apiConfig.model };
+  let body: Record<string, any> = { ...openAiShapedBody, model: openAiShapedBody.model || apiConfig.model };
   const requestId = options.requestId || `api-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
   const meta = options.meta ?? getApiCallAmbientContext();
+  const limits=requestLimits(apiConfig.baseUrl,String(body.model),options.limits);
   if (body.max_completion_tokens != null) delete body.max_tokens;
   if (normalizeChatApiFormat(apiConfig.apiFormat) === 'gemini-native') {
+    const nativeFit=fitRequest(body,limits);
+    body=nativeFit.body;
     const startedAt = Date.now();
     const data = await requestGeminiNativeChat(
       normalizeApiBaseUrl(apiConfig.baseUrl),
@@ -102,6 +107,7 @@ export async function completeChat(
   }
 
   if (!body.tools?.length && !body.functions?.length) body.messages = tokenmarketTurns({ ...apiConfig, model: body.model }, body.messages);
+  const fitted = fitRequest(body,limits);
   const data = await safeFetchJson(
     `${normalizeApiBaseUrl(apiConfig.baseUrl)}/chat/completions`,
     {
@@ -110,9 +116,10 @@ export async function completeChat(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiConfig.apiKey}`,
       },
-      body: JSON.stringify(body),
+      body: fitted.serialized,
       signal: options.signal,
       __sullyApiCallId: requestId,
+      __lemuriaFitted: true,
     } as RequestInit,
     options.maxRetries ?? 2,
     options.timeoutMs ?? 0,

@@ -16,7 +16,7 @@ import {
     CHANGELOG_2026_07_10,
     CHANGELOG_2026_08_03,
     CHANGELOG_2026_08_10,
-} from '../components/UpdateNotificationEvent';
+} from '../utils/faqSections';
 import { trackEvent } from '../utils/analytics';
 
 const FAQ_DATA = [

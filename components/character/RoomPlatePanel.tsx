@@ -190,7 +190,7 @@ const RoomPlatePanel: React.FC<RoomPlatePanelProps> = ({ charId, userName }) => 
             if (target.text === text) return null;
             return {
                 ...plate,
-                entries: plate.entries.map(e => e.id === entryId ? { ...e, text, updatedAt: Date.now() } : e),
+                entries: plate.entries.map(e => e.id === entryId ? { ...e, text, confirmed:true, updatedAt: Date.now() } : e),
                 updatedAt: Date.now(),
             };
         }).then(() => {
@@ -302,7 +302,7 @@ const RoomPlatePanel: React.FC<RoomPlatePanelProps> = ({ charId, userName }) => 
                                                             {e.text}
                                                         </p>
                                                         <p className="text-[10px] text-violet-300/90 mt-1">
-                                                            {fmtDate(e.firstLearnedAt)} · 得知{e.sourceCount > 1 ? ` · 印证 ${e.sourceCount} 次` : ''}
+                                                            {fmtDate(e.firstLearnedAt)} · {e.confirmed?'本人已确认':'待核对'}{e.sourceCount > 1 ? ` · 印证 ${e.sourceCount} 次` : ''}
                                                         </p>
                                                     </div>
                                                     <div className="shrink-0 flex flex-col items-end gap-1.5">

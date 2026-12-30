@@ -1,3 +1,4 @@
+import { ReplyRecovery } from '../components/ReplyRecovery';
 import React, { useState, useEffect, useRef, useLayoutEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useOS } from '../context/OSContext';
@@ -1514,18 +1515,18 @@ const Chat: React.FC = () => {
 
         if (toDeleteIds.length === 0) return;
 
-        await DB.deleteMessages(toDeleteIds);
-        discardVoiceForMessages(toDeleteIds);
-        // 重 roll 也删了消息：正常路径下这轮生成结束会再打脏一次，这里先打是兜住
-        // 「触发失败没走到生成收尾」的路径，云端 fire_pack 不能停在删除前。
-        markAmsgStateDirty({ char, userProfile, groups, realtimeConfig });
+        // The old bubbles stay readable until a replacement commits successfully.
+        const replaced = messages.slice(index + 1).reverse();
         const newHistory = messages.slice(0, index + 1);
-        setMessages(newHistory);
-        addToast('回溯对话中...', 'info');
         trackEvent('重新生成回复');
-
-        // 重 roll：不注入上一轮残留的情绪 buff 与意识流（innerState），两边独立重新生成。
-        triggerAI(newHistory, undefined, undefined, { skipEmotionInjection: true });
+        await triggerAI(newHistory, undefined, undefined, {
+            skipEmotionInjection: true,
+            replacing: replaced.map(m => ({ id:m.id, edit:m.metadata?.localEditRevision })),
+        });
+        if (!(await DB.getMessageById(lastMsg.id))) {
+            discardVoiceForMessages(toDeleteIds);
+            markAmsgStateDirty({ char, userProfile, groups, realtimeConfig });
+        }
     };
 
     const handleImageSelect = async (file: File) => {
@@ -2510,15 +2511,15 @@ const Chat: React.FC = () => {
         addToast('已设置 AI 原文读取断点', 'success');
     };
 
-    // 跳转到旧消息：加载全量到 messages，再用 windowedFocusMsgId 把 displayMessages
-    // 收窄到目标周围 51 条。"回到当前聊天"会把 visibleCount 重置回 30。
+    const jumpVersion = useRef(0);
     const handleJumpToMessageInChat = async (messageId: number) => {
         if (!activeCharacterId) return;
         setModalType('none');
-        const LARGE = 999999;
-        visibleCountRef.current = LARGE;
-        setVisibleCount(LARGE);
-        await reloadMessages(LARGE);
+        const version = ++jumpVersion.current;
+        const page = await DB.messagesAround(activeCharacterId, messageId, charRef.current?.hideSystemLogs);
+        if (version !== jumpVersion.current || charRef.current?.id !== activeCharacterId) return;
+        if (!page.length) return addToast('消息已不存在或当前不可见', 'info');
+        setMessages(page);
         setWindowedFocusMsgId(messageId);
         setFlashMsgId(messageId);
         // 等下一帧让目标节点挂上 DOM 再滚
@@ -2530,6 +2531,7 @@ const Chat: React.FC = () => {
     };
 
     const handleBackToCurrent = async () => {
+        jumpVersion.current++;
         setWindowedFocusMsgId(null);
         setFlashMsgId(null);
         visibleCountRef.current = 30;
@@ -2803,7 +2805,7 @@ const Chat: React.FC = () => {
         setFavoritedMsgIds(new Set());
         if (!activeCharacterId) return;
         DB.getMessageFavorites(activeCharacterId)
-            .then(rows => { if (!cancelled) setFavoritedMsgIds(new Set(rows.map(r => r.sourceMessageId))); })
+            .then(rows => { if (!cancelled) setFavoritedMsgIds(new Set(rows.filter(r => r.id === `mfav-${r.sourceMessageId}`).map(r => r.sourceMessageId))); })
             .catch(() => { /* 读取失败按未收藏处理 */ });
         return () => { cancelled = true; };
     }, [activeCharacterId]);
@@ -2814,7 +2816,7 @@ const Chat: React.FC = () => {
         const wasFavorited = favoritedMsgIds.has(msg.id);
         (async () => {
             // 共享收藏开关（与 DateApp 见面收藏同一入口）：幂等 + 取消收藏
-            const { added } = await toggleMessageFavorite({
+            const { added, favorite } = await toggleMessageFavorite({
                 msg,
                 char,
                 voiceData: voiceDataMap[msg.id],
@@ -2822,7 +2824,7 @@ const Chat: React.FC = () => {
             });
             if (added) {
                 setFavoritedMsgIds(prev => new Set(prev).add(msg.id));
-                addToast('已收进留音海螺 🐚', 'success');
+                addToast(favorite?.metadataSnapshot?.originalUnavailable ? '原声不可用，已保存文字' : '已收进留音海螺 🐚', 'success');
                 trackEvent('收藏一条消息到留音海螺');
             } else {
                 setFavoritedMsgIds(prev => { const next = new Set(prev); next.delete(msg.id); return next; });
@@ -3927,10 +3929,11 @@ const Chat: React.FC = () => {
 
                 {/* 开关写着「已开启」、这一轮却在本地生成时，把原因说给用户听 */}
                 <InstantChatRouteNotice charId={activeCharacterId} />
+                {char && !isTyping && <ReplyRecovery actor={char.id} surface="chat" refresh={() => { setReplyIssue(char.id, null); void reloadMessages(visibleCount); }} />}
                 {replyIssue && !isTyping && !instantChatPending && !selectionMode && (
                     <div role="alert" className="mx-3 my-1 shrink-0 rounded-xl bg-slate-900/95 text-white px-3 py-2 text-xs leading-5 shadow-md">
                         <div className="flex items-start gap-2">
-                            <span className="flex-1">{replyIssue.message} <span className="opacity-70">{replyIssue.code}</span></span>
+                            <span className="flex-1">{replyIssue.message}</span>
                             <button type="button" aria-label="关闭回复提示" className="px-2 text-lg" onClick={() => setReplyIssue(char.id, null)}>×</button>
                         </div>
                         {replyIssue.canShorten && (

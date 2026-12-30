@@ -12,7 +12,7 @@ export default function PersonalNotesEditor({ message, entry, actors, close, sav
 }) {
     const { apiConfig } = useOS();
     const [preview, setPreview] = useState<Note[] | null>(null);
-    const [rows, setRows] = useState<Note[]>(() => actors.flatMap(a => notesFor(message, a.id, entry, true)));
+    const [rows, setRows] = useState<Note[]>(() => actors.flatMap(a => notesFor(message, a.id, entry, true,true)));
     const [share, setShare] = useState(message.metadata?.shareExperience === true);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -43,7 +43,9 @@ export default function PersonalNotesEditor({ message, entry, actors, close, sav
             const notes = rows.filter(n => n.text.trim());
             const current = await DB.getMessageById(message.id);
             if (!current || current.charId !== message.charId || current.content !== message.content) throw new Error('楼层已变化，请重新打开');
-            await DB.updateMessageMetadata(message.id, prev => ({ ...prev, personalNotes: notes, shareExperience: share }));
+            await DB.updateMessageMetadata(message.id, prev => ({ ...prev, personalNotes: notes, notesConfirmed:true, shareExperience: share,
+                storyTransfers: prev.storyTransfers?.filter((r: import('../../../utils/storyContinuity').Transfer) =>
+                    JSON.stringify(r.notes) === JSON.stringify(notes.filter(n=>n.owner===r.owner))) }));
             await saved();
             close();
         } catch (e) { setError(String(e)); setBusy(false); }

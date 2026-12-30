@@ -1,3 +1,4 @@
+import { KnowledgePanel } from '../components/KnowledgePanel';
 import React, { useState, useEffect, useCallback, useDeferredValue, useMemo } from 'react';
 import { useOS } from '../context/OSContext';
 import {
@@ -479,9 +480,10 @@ const MemoryWaterlineEditor: React.FC<{
     expanded: boolean;
     disabled?: boolean;
     onToggle: () => void;
+    onStrategyChange: (enabled: boolean) => void;
     onPresetChange: (preset: MemoryPalaceWaterlinePreset) => void;
     onSaveCustom: (hotZoneSize: number, bufferThreshold: number) => void;
-}> = ({ character, expanded, disabled, onToggle, onPresetChange, onSaveCustom }) => {
+}> = ({ character, expanded, disabled, onToggle, onStrategyChange, onPresetChange, onSaveCustom }) => {
     const resolved = resolveMemoryPalaceWaterline(character.memoryPalaceWaterline);
     const [hotDraft, setHotDraft] = useState(String(resolved.hotZoneSize));
     const [bufferDraft, setBufferDraft] = useState(String(resolved.bufferThreshold));
@@ -559,7 +561,7 @@ const MemoryWaterlineEditor: React.FC<{
                     </div>
                     <div style={{ marginTop: 7 }}><b style={{ color: '#7c3aed' }}>水位线前（较旧的一侧）</b>：聊天已经经过向量化，被整理进记忆宫殿。原记录仍在数据库里，没有删除；AI 平时不再整段重读，需要时会从记忆宫殿召回。</div>
                     <div style={{ marginTop: 4 }}><b style={{ color: '#7c3aed' }}>水位线后（较新的一侧）</b>：聊天暂时保留为原文，包括正在等待整理的内容，以及 AI 每次直接读取的最近原文。</div>
-                    <div style={{ marginTop: 4 }}>等待区攒够设定条数后，较早的约 85% 会被向量化并移到水位线前，留下约 15% 衔接下一次整理。</div>
+                    <div style={{ marginTop: 4 }}>旧模式下，等待区攒够设定条数后，较早的约 85% 会被向量化并移到水位线前，留下约 15% 衔接下一次整理。</div>
                     <div style={{ marginTop: 6, padding: '7px 8px', borderRadius: 9, background: '#faf5ff', color: '#6d28d9' }}>
                         例如 50 / 20：AI 每次直接读最近 50 条；在这 50 条之外又攒够 20 条等待内容时，约 17 条会被向量化、进入水位线前，约 3 条留下衔接。一问一答通常约 2 条消息。
                     </div>
@@ -572,6 +574,13 @@ const MemoryWaterlineEditor: React.FC<{
 
             {expanded && (
                 <div style={{ padding: '0 10px 11px' }} onClick={e => e.stopPropagation()}>
+                    <label className="flex items-start gap-2 mb-3 p-2 rounded-xl bg-white text-xs text-slate-700">
+                        <input type="checkbox" disabled={disabled} checked={resolved.strategy === 'continuous'}
+                            onChange={e => onStrategyChange(e.target.checked)} />
+                        <span>分段接续整理<span className="block mt-1 text-[11px] text-slate-500">
+                            攒够后整理全部等待内容。每段单独保存，失败从缺口继续。关闭后沿用旧版 85% 整轮整理。
+                        </span></span>
+                    </label>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 6 }}>
                         {WATERLINE_PRESET_ORDER.map(preset => {
                             const active = resolved.preset === preset;
@@ -1343,6 +1352,7 @@ export default function MemoryPalaceApp() {
                 selectedNode.id,
                 {
                 content: editContent.trim(),
+                confirmed: true,
                 importance: editImportance,
                 mood: editMood.trim(),
                 room: editRoom,
@@ -1512,7 +1522,9 @@ export default function MemoryPalaceApp() {
     ) => {
         const before = resolveMemoryPalaceWaterline(target.memoryPalaceWaterline);
         const after = resolveMemoryPalaceWaterline(nextConfig);
-        updateCharacter(target.id, { memoryPalaceWaterline: nextConfig });
+        updateCharacter(target.id, { memoryPalaceWaterline: nextConfig && {
+            strategy: target.memoryPalaceWaterline?.strategy, ...nextConfig,
+        } });
 
         const faster = after.hotZoneSize <= before.hotZoneSize
             && after.bufferThreshold <= before.bufferThreshold
@@ -2624,6 +2636,10 @@ export default function MemoryPalaceApp() {
                                                     expanded={waterlineEditorCharId === c.id}
                                                     disabled={syncing}
                                                     onToggle={() => setWaterlineEditorCharId(current => current === c.id ? null : c.id)}
+                                                    onStrategyChange={enabled => saveCharacterWaterline(c, {
+                                                        preset: 'online', ...c.memoryPalaceWaterline,
+                                                        strategy: enabled ? 'continuous' : 'legacy',
+                                                    })}
                                                     onPresetChange={preset => handleWaterlinePresetChange(c, preset)}
                                                     onSaveCustom={(hotZoneSize, bufferThreshold) => handleSaveCustomWaterline(
                                                         c,
@@ -2799,7 +2815,7 @@ export default function MemoryPalaceApp() {
 
     // ─── 未启用记忆宫殿 ─────────────────────────────────
 
-    if (!char!.memoryPalaceEnabled && view !== 'globalSettings') {
+    if (char && !char.memoryPalaceEnabled && view !== 'globalSettings') {
         return (
             <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
                 <div
@@ -2863,7 +2879,7 @@ export default function MemoryPalaceApp() {
         v <= 0.5 ? '偶尔会想起旧事' :
         v <= 0.8 ? '敏感，容易纠结旧事' : '执念很深，难以释怀';
 
-    if (detectingPersonality && view !== 'globalSettings') {
+    if (char && detectingPersonality && view !== 'globalSettings') {
         return (
             <div style={{ paddingLeft: 32, paddingRight: 32, paddingBottom: 32, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
                 <div style={{ marginBottom: 16, color: '#7c3aed', animation: 'pulse 2s ease-in-out infinite', display: 'inline-flex' }}>
@@ -2879,7 +2895,7 @@ export default function MemoryPalaceApp() {
         );
     }
 
-    if (pendingPersonality && view !== 'globalSettings') {
+    if (char && pendingPersonality && view !== 'globalSettings') {
         return (
             <div style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, paddingTop: SAFE_PAD_TOP, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: 300 }}>
                 <div style={{ marginBottom: 12, color: '#7c3aed', display: 'inline-flex' }}>
@@ -3769,7 +3785,7 @@ create table if not exists memory_vectors (
                 </>)}
 
                 {/* 人格风格 & 反刍倾向：由 LLM 自动推断，默认折叠 */}
-                {!isGlobal && (<>
+                {!isGlobal && char && (<>
                 <details style={{ marginTop: 16 }}>
                     <summary style={{ fontSize: 10, color: '#c4c4c4', cursor: 'pointer', userSelect: 'none' }}>
                         认知参数
@@ -4742,6 +4758,7 @@ create table if not exists memory_vectors (
 
     // ─── 宫殿概览视图 ────────────────────────────────
 
+    if (!char) return null;
     if (view === 'palace') {
         return (
             <div style={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: SAFE_PAD_TOP, maxHeight: '100%', overflowY: 'auto' }}>
@@ -4784,6 +4801,7 @@ create table if not exists memory_vectors (
                     <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
                         {totalCount} 条记忆 · {boxCount} 个事件盒 · {anticipations.length} 个期盼
                     </div>
+                    <KnowledgePanel key={char.id} actor={char.id}/>
                     <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
                         <div
                             onClick={openAllMemories}
@@ -5765,6 +5783,13 @@ create table if not exists memory_vectors (
                         /* ─── 查看模式 ─── */
                         <>
                             <div style={{ fontSize: 15, lineHeight: 1.6, marginBottom: 12 }}>{selectedNode.content}</div>
+                            {selectedNode.evidence?.length ? <p className="my-2 text-xs text-slate-500">原文依据 {selectedNode.evidence.map(ref=>'#'+ref.id+(ref.edit?'（已编辑）':'')).join('、')} · 发送前复核</p>
+                                : !selectedNode.confirmed && <p className="my-2 text-xs text-amber-700">来源待核对。核实后可编辑并保存确认，原聊天不变。</p>}
+                            {selectedNode.reviewOriginal && <details className="my-3 rounded-xl p-3 bg-amber-50 text-sm text-amber-900">
+                                <summary>待核对 · 原记录不参与召回</summary>
+                                <p className="whitespace-pre-wrap break-words py-2">{selectedNode.reviewOriginal}</p>
+                                <p>请根据仍保留的原文重新编辑记忆，保存后移除这份旧记录。</p>
+                            </details>}
 
                             <div style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.8 }}>
                                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>

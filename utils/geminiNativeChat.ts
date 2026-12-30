@@ -1,3 +1,4 @@
+import { checkNativeRequest } from './requestBudget';
 import { readReply } from './replyBoundary';
 import type { StreamHooks } from './safeApi';
 import { assertCompletionDelivered } from './completionOutcome';
@@ -638,7 +639,7 @@ export async function requestGeminiNativeChat(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify(nativeBody),
+    body: checkNativeRequest(nativeBody),
     signal: options.signal,
   });
   if (!response.ok) {

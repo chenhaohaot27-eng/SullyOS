@@ -52,14 +52,23 @@ export function planDateDeletion(rows: Record<string, any[]>, charId: string, se
         if (!ids.some(id => deleted.has(id))) continue;
         const remaining = ids.filter(id => !ledger.messageIds.includes(id));
         if (!remaining.length) { removed.add(node.id); continue; }
-        const material = rows.messages.filter(m => m.charId === charId && remaining.includes(m.id));
+        const material = rows.messages.filter(m => m.charId === charId && !m.groupId && remaining.includes(m.id) &&
+            !['story_theater','story_theater_memory'].includes(m.metadata?.source));
         if (material.length !== remaining.length || material.some(m => !m.content?.trim() || (m.type !== 'text' && m.type !== 'voice'))) {
-            ledger.unresolvedNodeIds!.push(node.id);
+            if (!ledger.unresolvedNodeIds!.includes(node.id)) ledger.unresolvedNodeIds!.push(node.id);
+            // Preserve the original for local review only. Rebuild summaries, vectors and
+            // descendants against a neutral marker instead of stale mixed-source text.
+            changed.set(node.id, replace('memory_nodes', {
+                ...node, evidence:undefined,confirmed:undefined,reviewOriginal: node.reviewOriginal ?? node.content,
+                content: '【来源不完整，待核对】', sourceMessageIds: remaining,
+                embedded:false, tags:[], mood:'neutral',
+            }));
             warnings.push(`记忆 ${node.id} 含多来源且保留材料不完整，重建失败，已保留原记忆供人工核查。`);
             continue;
         }
         changed.set(node.id, replace('memory_nodes', {
-            ...node, content: material.map(m => `${m.role === 'user' ? '用户' : '角色'}：${m.content}`).join('\n'),
+            ...node, reviewOriginal:undefined, confirmed:undefined,
+            evidence:node.evidence?.filter((e:{id:number})=>remaining.includes(e.id)), content: material.map(m => `${m.role === 'user' ? '用户' : '角色'}：${m.content}`).join('\n'),
             sourceMessageIds: remaining, embedded: false, tags: [], mood: 'neutral',
         }));
     }
@@ -72,7 +81,7 @@ export function planDateDeletion(rows: Record<string, any[]>, charId: string, se
             if (removed.has(n.sourceId)) { removed.add(n.id); progress = true; }
             else if (changed.has(n.sourceId)) {
                 const parent = changed.get(n.sourceId);
-                changed.set(n.id, replace('memory_nodes', { ...n, content: parent.content, sourceMessageIds: parent.sourceMessageIds, embedded: false, tags: [], mood: 'neutral' }));
+                changed.set(n.id, replace('memory_nodes', { ...n,confirmed:undefined,evidence:parent.evidence,content: parent.content, sourceMessageIds: parent.sourceMessageIds, embedded: false, tags: [], mood: 'neutral' }));
                 progress = true;
             }
         }
@@ -88,12 +97,12 @@ export function planDateDeletion(rows: Record<string, any[]>, charId: string, se
         if (summary) {
             if (!kept.length) removed.add(summary.id);
             else changed.set(summary.id, replace('memory_nodes', {
-                ...summary, content: material.map(n => n.content).join('\n'),
+                ...summary, confirmed:undefined, evidence:material.flatMap(n=>n.evidence || []), content: material.map(n => n.content).join('\n'),
                 sourceMemoryIds: kept, sourceMessageIds: [...new Set(material.flatMap(n => n.sourceMessageIds || []))],
                 tags: [], embedded: false, mood: 'neutral',
             }));
         }
-        replace('event_boxes', { ...box, name: '保留的见面相关记忆', tags: [],
+        replace('event_boxes', { ...box, pendingCompression:undefined, name: '保留的见面相关记忆', tags: [],
             liveMemoryIds: box.liveMemoryIds.filter((id: string) => !removed.has(id)),
             archivedMemoryIds: box.archivedMemoryIds.filter((id: string) => !removed.has(id)),
             summaryNodeId: kept.length ? box.summaryNodeId : null, updatedAt: revision,

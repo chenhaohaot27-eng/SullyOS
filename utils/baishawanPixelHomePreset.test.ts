@@ -98,6 +98,30 @@ describe('白沙湾 · Mo Art Studio 整屋 preset', () => {
     expect(await PixelAssetDB.getAll()).toHaveLength(38);
   });
 
+  it('02-08 同人重复导入不增副本，改名保留编号，坏包与同号异图整体回退',async()=>{
+    const json=readFileSync(publicPath,'utf8');
+    const preset=JSON.parse(json);
+    const id=preset.rooms[0].roomId;
+    expect((await importPreset(json,'A')).assetsImported).toBe(38);
+    expect(await importPreset(json,'A')).toMatchObject({success:true,roomsImported:9,assetsImported:0});
+    await PixelRoomDB.renameRoom('A',id,'新庭院');
+    const before=await getOrCreateHomeState('A');
+    expect(before.rooms.flatMap(r=>r.furniture)).toHaveLength(85);
+    expect(before.roomMetadata[0]).toMatchObject({name:'新庭院',id});
+    preset.assets.push({...preset.assets[0],id:'should-rollback'});
+    preset.rooms[8].furniture[0].assetId='missing';
+    expect((await importPreset(JSON.stringify(preset),'A')).success).toBe(false);
+    expect(await PixelAssetDB.getAll()).toHaveLength(38);
+    expect(await getOrCreateHomeState('A')).toEqual(before);
+    const collision=JSON.parse(json);
+    collision.assets[0].pixelImage='different';
+    expect((await importPreset(JSON.stringify(collision),'B')).success).toBe(false);
+    expect(await PixelRoomDB.getAllForChar('B')).toBeNull();
+    fetchMock.mockResolvedValueOnce({ok:false}).mockResolvedValueOnce({ok:true,json:async()=>JSON.parse(json)});
+    expect((await getOrCreateHomeState('B')).rooms).toHaveLength(7);
+    expect((await getOrCreateHomeState('A')).roomMetadata[0].name).toBe('新庭院');
+  });
+
   it('整屋导入替换目标目录但不影响其他角色', async () => {
     const otherBefore = await getOrCreateHomeState('other-character');
     await getOrCreateHomeState('existing-target');

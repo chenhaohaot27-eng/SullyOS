@@ -24,7 +24,8 @@ describe('剧情正常记忆归档原文入口', () => {
 
     it('分页、批量展开和完整导出接线不会退化', () => {
         expect(source).toContain('const STORY_PAGE_SIZE = 10;');
-        expect(source).toContain('messages.slice(messagePage * STORY_PAGE_SIZE');
+        expect(source).toContain('DB.storyPage(threadId,STORY_PAGE_SIZE,page)');
+        expect(source).toContain('formatStoryTheaterExport(entry, mask.name, actors.map(actor => actor.name), await readAll())');
         expect(source).toContain("allPageArchivesExpanded ? '全部收起' : '全部展开'");
         expect(source).toContain("title='导出全部剧情原文'");
         expect(source).toContain("<StoryPagination className='mt-8'");

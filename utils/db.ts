@@ -1,3 +1,4 @@
+import { RestorePlan } from './restorePlan';
 import { withMemoryMutation } from './memoryMutationGate';
 import { DATE_DELETION_STORE, guardedPut, sanitizeDeletedRow } from './dateDeletionLedger';
 
@@ -130,7 +131,8 @@ const STORE_VR_SETTINGS = 'vr_settings';          // 彼方设置单例：独立
 const STORE_API_CALL_LOG = 'api_call_log';        // 全局 API 调用记录单例（id='log'，保留近 5 天）
 const STORE_WORLDS = 'worlds';                    // 家园·世界定义（成员/NPC/居住/关系/模式）
 const STORE_WORLD_EPISODES = 'world_episodes';    // 家园·演绎历史（每轮一条，index worldId）
-const STORE_LIVING_WORLD = 'living_world';         // Living World 被动基础层（state + append-only events）
+const STORE_LIVING_WORLD = 'living_world';         // Living World 状态、事件及家园演绎记录
+export const worldTickLedgerId = (worldId: string) => `world-tick:${worldId}`;
 const STORE_GIFT_RECORDS = 'gift_records';         // 礼物 GiftRecord（utils/giftStore.ts 独占数据访问；eventKey 唯一索引做持久幂等）
 const STORE_FOOD_CATALOG = 'food_catalog';         // 外卖商品目录（Phase 1；订单留待后续独立 store）
 const STORE_FOOD_ORDERS = 'food_orders';           // 外卖订单（Phase 2；Chat 卡片只做投影）
@@ -141,6 +143,16 @@ const STORE_MUSIC_LISTEN_SESSIONS = 'music_listen_sessions'; // 「和 ta 一起
 const STORE_LIFE_RECORDS = 'life_records';        // 生活记录：生理期/药盒打卡/锻炼（记账走 bank_transactions）
 const STORE_MED_PLANS = 'med_plans';              // 药盒计划（每天几点吃什么药）
 const STORE_LIFE_SETTINGS = 'life_record_settings'; // 生活记录设置单例（id='main'：周期长度等）
+function invalidateStoryIndex(tx: IDBTransaction, thread: string) {
+    if (!thread.startsWith('story-theater:')) return;
+    const store=tx.objectStore(STORE_STORY_THEATERS);
+    const request=store.get(thread.slice('story-theater:'.length));
+    request.onsuccess=()=>{
+        if (!request.result?.noteSources) return;
+        const {noteSources,...entry}=request.result;
+        store.put(entry);
+    };
+}
 const STORE_STORY_THEATERS = 'story_theaters';       // 见面·剧情条目（消息用 story-theater:${id}）
 const STORE_STORY_THEATER_PRESETS = 'story_theater_presets'; // 糯米机原生剧情预设
 const STORE_STORY_THEATER_MASKS = 'story_theater_masks'; // 剧场原创人物面具
@@ -192,34 +204,11 @@ export const openDB = (): Promise<IDBDatabase> => {
 
     request.onerror = () => {
         const err = request.error;
-        // 版本回退兜底: 浏览器里已存在「比当前 build 的 DB_VERSION 更高」的版本时
-        // (用户先跑过更新的 build / 另一个 tab 升过级 / SW 缓存了更新的 bundle),
-        // 带 DB_VERSION 打开会抛 VersionError("lower version than existing")。
-        // 旧逻辑直接 reject → 整个 origin 的 IndexedDB 读写全挂: SYSTEM ERROR、
-        // 美化(themes 存在库里)读不出来、线下(LifeSim)进不去。其实更高版本的 store
-        // 只是当前 schema 的超集, 不带版本号打开就能连到现有版本、读写完全兼容,
-        // 不需要也不能降级建表。所以这里回退到「不带版本号 open」一次而不是报死。
+        // Never let an older tab write through a newer schema.
         if (err?.name === 'VersionError') {
-            console.warn('[DB] open VersionError —— 现有版本高于当前 build, 回退到不带版本号打开');
-            settled = true; // 原 request 已终结 (VersionError 后不会再 onsuccess), 标记以防迟到回调
-            const fb = indexedDB.open(DB_NAME); // 不带版本号 = 连到现有(更高)版本, 不触发 upgrade
-            fb.onsuccess = () => {
-                const db = fb.result;
-                // 与正常路径一致地挂上失效自愈回调 (另一 tab 升级 / 浏览器强关连接)。
-                db.onversionchange = () => {
-                    db.close();
-                    if (dbPromise === promise) dbPromise = null;
-                };
-                db.onclose = () => {
-                    if (dbPromise === promise) dbPromise = null;
-                };
-                resolve(db);
-            };
-            fb.onerror = () => {
-                console.error("DB Open Error (versionless fallback):", fb.error);
-                if (dbPromise === promise) dbPromise = null;
-                reject(fb.error);
-            };
+            settled = true;
+            if (dbPromise === promise) dbPromise = null;
+            reject(new Error('本机已有更新版本的存档，请关闭旧页面并更新后重试'));
             return;
         }
         console.error("DB Open Error:", err);
@@ -717,7 +706,15 @@ export const DB = {
     // 等事务真正提交再 resolve —— 否则调用方 await 后立刻重读 DB 会拿到旧值 (情绪 buff 落库竞态根因).
     return new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_CHARACTERS, DATE_DELETION_STORE], 'readwrite');
-      guardedPut(transaction, STORE_CHARACTERS, character);
+      const read = transaction.objectStore(STORE_CHARACTERS).get(character.id);
+      read.onsuccess = () => {
+          // Profile edits in another tab must not roll back a committed meeting.
+          const saved = read.result?.savedDateState;
+          const incoming = character.savedDateState;
+          const preserve = saved?.meetingVersion && (saved.meetingVersion !== incoming?.meetingVersion ||
+              saved.timestamp > (incoming?.timestamp ?? 0));
+          guardedPut(transaction, STORE_CHARACTERS, preserve ? { ...character, savedDateState: saved } : character);
+      };
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error || new Error('saveCharacter aborted'));
@@ -827,6 +824,79 @@ export const DB = {
     });
   },
 
+  // Read one display page and the tail used for retry. Keep count, rows and
+  // anchor in one snapshot so a concurrent append cannot shift the page.
+  storyPage: async (thread:string,size:number,requested?:number) => {
+      if (!thread.startsWith('story-theater:') || !Number.isSafeInteger(size) || size<1) throw Error('剧情分页参数无效');
+      const db=await openDB();
+      return new Promise<{rows:Message[];tail:Message[];pages:number;page:number}>((resolve,reject)=>{
+          const tx=db.transaction(STORE_MESSAGES,'readonly');
+          const index=tx.objectStore(STORE_MESSAGES).index('charId');
+          const count=index.count(thread);
+          const rows:Message[]=[],tail:Message[]=[];
+          let pages=1,page=0;
+          count.onsuccess=()=>{
+              pages=Math.max(1,Math.ceil(count.result/size));
+              page=Math.max(0,Math.min(requested ?? pages-1,pages-1));
+              const range=IDBKeyRange.only(thread);
+              const read=(list:Message[],skip:number,limit:number,dir:IDBCursorDirection)=>{
+                  const req=index.openCursor(range,dir);
+                  req.onsuccess=()=>{
+                      const c=req.result;
+                      if (!c) return;
+                      if (skip) {c.advance(skip);skip=0;return;}
+                      const row=c.value as Message;
+                      if (!row.groupId && row.metadata?.source==='story_theater') list.push(row);
+                      if (--limit>0)c.continue();
+                  };
+              };
+              read(rows,page*size,size,'next');
+              read(tail,0,size,'prev');
+          };
+          tx.onabort=()=>reject(tx.error);
+          tx.oncomplete=()=>resolve({rows,tail:tail.reverse(),pages,page});
+      });
+  },
+
+  // Seek inside the existing non-unique index, without materialising skipped rows.
+  readPrivatePage: async (charId: string, opts: {
+      anchor: number; direction: 'prev' | 'next'; limit?: number; chatOnly?: boolean; hideLogs?: boolean;
+  }): Promise<Message[]> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const req = db.transaction(STORE_MESSAGES).objectStore(STORE_MESSAGES)
+              .index('charId').openCursor(IDBKeyRange.only(charId), opts.direction);
+          const rows: Message[] = [];
+          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+              const c = req.result;
+              if (!c || rows.length >= (opts.limit ?? Infinity)) {
+                  resolve(opts.direction === 'prev' ? rows.reverse() : rows);
+                  return;
+              }
+              const id = Number(c.primaryKey);
+              if (opts.direction === 'prev' ? id > opts.anchor : id < opts.anchor) {
+                  c.continuePrimaryKey(charId, opts.anchor);
+                  return;
+              }
+              const m = c.value as Message;
+              const source = m.metadata?.source;
+              if (!m.groupId && source !== 'story_theater_memory'
+                  && !(opts.chatOnly && (source === 'date' || source === 'call'))
+                  && !(opts.hideLogs && m.role === 'system' && m.type !== 'score_card')) rows.push(m);
+              c.continue();
+          };
+      });
+  },
+
+  messagesAround: async (charId: string, anchor: number, hideLogs = false) => {
+      const [before, after] = await Promise.all([
+          DB.readPrivatePage(charId, { anchor, direction: 'prev', limit: 26, chatOnly: true, hideLogs }),
+          DB.readPrivatePage(charId, { anchor: anchor + 1, direction: 'next', limit: 25, chatOnly: true, hideLogs }),
+      ]);
+      return before.at(-1)?.id === anchor ? [...before, ...after] : [];
+  },
+
   // Performance: Load only the most recent N messages for a character
   getRecentMessagesByCharId: async (charId: string, limit: number, includeProcessed: boolean = false): Promise<Message[]> => {
     const db = await openDB();
@@ -843,7 +913,8 @@ export const DB = {
           const cursor = cursorReq.result;
           if (cursor && collected.length < limit) {
               const m = cursor.value as Message;
-              if (!m.groupId && m.metadata?.source !== 'story_theater_memory' && (includeProcessed || m.id > hwm)) collected.push(m);
+              if (!includeProcessed && m.id<=hwm) { resolve(collected.reverse()); return; }
+              if (!m.groupId && m.metadata?.source !== 'story_theater_memory') collected.push(m);
               cursor.continue();
           } else {
               resolve(collected.reverse());
@@ -854,6 +925,42 @@ export const DB = {
   },
 
   // 游标逐条读同一角色或剧情的记录，不累积原文和图片。倒序回顾时可以返回 false 提前结束。
+  scanStoryNotes: async (thread: string, owner: string, visit:(m:Message)=>void):Promise<void>=>{
+      const db=await openDB();
+      return new Promise((resolve,reject)=>{
+          const tx=db.transaction([STORE_MESSAGES,STORE_STORY_THEATERS],'readwrite');
+          const stories=tx.objectStore(STORE_STORY_THEATERS),messages=tx.objectStore(STORE_MESSAGES);
+          tx.onabort=()=>reject(tx.error || Error('剧情索引读取中断'));
+          tx.oncomplete=()=>resolve();
+          const read=stories.get(thread.slice('story-theater:'.length));
+          read.onsuccess=()=>{
+              const story:StoryTheaterEntry=read.result;
+              if (!story?.characterIds?.includes(owner)) return;
+              if (Array.isArray(story.noteSources)) {
+                  for (const id of story.noteSources.find(s=>s.owner===owner)?.ids || []) {
+                      const row=messages.get(id);
+                      row.onsuccess=()=>{if(row.result?.charId===thread) visit(row.result)};
+                  }
+                  return;
+              }
+              const index=story.characterIds.map(actor=>({owner:actor,ids:[] as number[]}));
+              const scan=messages.index('charId').openCursor(IDBKeyRange.only(thread));
+              scan.onsuccess=()=>{
+                  const cursor=scan.result;
+                  if (!cursor) {stories.put({...story,noteSources:index});return}
+                  const m:Message=cursor.value;
+                  if (!m.groupId && m.metadata?.source==='story_theater' && Array.isArray(m.metadata.personalNotes)) {
+                      for (const slot of index) if(m.metadata.personalNotes.some((n:any)=>n?.owner===slot.owner)) {
+                          slot.ids.push(m.id);
+                          if(slot.owner===owner)visit(m);
+                      }
+                  }
+                  cursor.continue();
+              };
+          };
+      });
+  },
+
   scanPersonalHistory: async (
       thread: string, visit: (m: Message) => void | boolean, direction: 'next' | 'prev' = 'next',
   ): Promise<void> => {
@@ -895,6 +1002,28 @@ export const DB = {
       };
       cursorReq.onerror = () => reject(cursorReq.error);
     });
+  },
+
+  // Call history can predate the extraction watermark. Retain only the requested
+  // session's rows; unrelated private pictures never accumulate in a getAll result.
+  callRows: async (charId:string,sessionId?:string) => {
+      const db=await openDB();
+      const tx=db.transaction(STORE_MESSAGES,'readonly');
+      const read=tx.objectStore(STORE_MESSAGES).index('charId').openCursor(IDBKeyRange.only(charId));
+      const rows:Message[]=[];
+      return new Promise<Message[]>((resolve,reject)=>{
+          tx.onabort=()=>reject(tx.error);
+          tx.oncomplete=()=>resolve(rows);
+          read.onsuccess=()=>{
+              const cursor=read.result;
+              if (!cursor) return;
+              const m=cursor.value as Message;
+              const meta=m.metadata;
+              if (!m.groupId && meta?.callSessionId && (!sessionId || meta.callSessionId===sessionId)
+                  && (meta.source==='call' || meta.source==='call-end-popup')) rows.push(m);
+              cursor.continue();
+          };
+      });
   },
 
   // DateApp 等按来源展示的轻量历史读取：用 charId 索引倒序扫，只收集目标 source 的最近 N 条。
@@ -1021,13 +1150,17 @@ export const DB = {
   saveMessage: async (msg: Omit<Message, 'id' | 'timestamp'> & { timestamp?: number }): Promise<number> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-        const transaction = db.transaction(msg.groupId ? [STORE_MESSAGES, STORE_GROUPS] : STORE_MESSAGES, 'readwrite');
+        const withNotes = !msg.groupId && msg.metadata?.source==='story_theater' && msg.metadata?.personalNotes?.length;
+        const transaction = db.transaction(msg.groupId ? [STORE_MESSAGES, STORE_GROUPS] : withNotes ? [STORE_MESSAGES,STORE_STORY_THEATERS] : STORE_MESSAGES, 'readwrite');
+        if (withNotes) invalidateStoryIndex(transaction,msg.charId);
         const store = transaction.objectStore(STORE_MESSAGES);
         const timestamp = typeof msg.timestamp === 'number' ? msg.timestamp : Date.now();
         const { timestamp: _ignored, ...payload } = msg;
         let newId: number;
         const insert = (group?: GroupProfile) => {
-            const metadata = group?.members ? { ...payload.metadata, groupAudience: [...group.members] } : payload.metadata;
+            const requested = payload.metadata?.groupAudience;
+            const metadata = payload.groupId ? { ...payload.metadata, groupAudience: (group?.members ?? [])
+                .filter(id => requested === undefined || (Array.isArray(requested) && requested.includes(id))) } : payload.metadata;
             const request = store.add({ ...payload, ...(metadata ? { metadata } : {}), timestamp });
             request.onsuccess = () => { newId = request.result as number; };
         };
@@ -1079,8 +1212,9 @@ export const DB = {
             const data = req.result as Message;
             if (data) {
                 data.content = content;
+                data.metadata = { ...data.metadata, localEditRevision: crypto.randomUUID() };
                 if (data.metadata?.source === 'story_theater') {
-                    data.metadata = { ...data.metadata, personalNotes: [], shareExperience: false };
+                    data.metadata = { ...data.metadata, personalNotes: [], shareExperience: false, storyChanges: [], storyTransfers: [] };
                 }
                 store.put(data);
             } else {
@@ -1093,7 +1227,7 @@ export const DB = {
 
   updateMessageMetadata: async (id: number, updater: (prev: any) => any): Promise<void> => {
     const db = await openDB();
-    const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
+    const transaction = db.transaction([STORE_MESSAGES,STORE_STORY_THEATERS], 'readwrite');
     const store = transaction.objectStore(STORE_MESSAGES);
 
     return new Promise((resolve, reject) => {
@@ -1104,6 +1238,7 @@ export const DB = {
             const data = req.result as Message | undefined;
             if (data) {
                 (data as any).metadata = updater((data as any).metadata);
+                if (data.metadata?.source==='story_theater') invalidateStoryIndex(transaction,data.charId);
                 store.put(data);
             } else {
                 reject(new Error('Message not found'));
@@ -1627,17 +1762,20 @@ export const DB = {
    * sourceMessageId 索引非唯一：同一条 Message 的整条收藏（mfav-<msgId>）与
    * 多条片段收藏（mfav-<msgId>-ft/fv-<hash>）并存互不覆盖。
    */
-  saveMessageFavorite: async (fav: MessageFavorite): Promise<MessageFavorite> => {
+  saveMessageFavorite: async (fav: MessageFavorite, audio?: Blob): Promise<MessageFavorite> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
-          const transaction = db.transaction(STORE_MESSAGE_FAVORITES, 'readwrite');
+          const transaction = db.transaction(audio ? [STORE_MESSAGE_FAVORITES, STORE_ASSETS] : STORE_MESSAGE_FAVORITES, 'readwrite');
           const store = transaction.objectStore(STORE_MESSAGE_FAVORITES);
           let existing: MessageFavorite | undefined;
           let settled = false;
           const getReq = store.get(fav.id);
           getReq.onsuccess = () => {
               existing = getReq.result as MessageFavorite | undefined;
-              if (!existing) store.put(fav); // 幂等：已存在则不写，保留原 favoritedAt
+              if (!existing) {
+                   if (audio) transaction.objectStore(STORE_ASSETS).add({ id: fav.mediaRef, data: { blob: audio } });
+                   store.add(fav);
+               }
           };
           getReq.onerror = () => {
               if (settled) return;
@@ -1663,6 +1801,22 @@ export const DB = {
   },
 
   /** 按收藏 id 精确回读（落库验证 / 片段级幂等检查用）。 */
+  removeUnreferencedFragment: async (id: string): Promise<void> => {
+      if (!id.startsWith('voice_frag_')) return;
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction([STORE_MESSAGE_FAVORITES, STORE_ASSETS], 'readwrite');
+          const scan = tx.objectStore(STORE_MESSAGE_FAVORITES).openCursor();
+          scan.onsuccess = () => {
+              const row = scan.result;
+              if (!row) tx.objectStore(STORE_ASSETS).delete(id);
+              else if (row.value.mediaRef !== id) row.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+      });
+  },
+
   getMessageFavoriteById: async (id: string): Promise<MessageFavorite | null> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
@@ -1988,7 +2142,11 @@ export const DB = {
           const transaction = db.transaction(STORE_TASKS, 'readonly');
           const store = transaction.objectStore(STORE_TASKS);
           const request = store.getAll();
-          request.onsuccess = () => resolve(request.result || []);
+          request.onsuccess = () => {
+              const rows:Task[]=request.result||[];
+              if (!rows.some(t=>t.promiseRef)) return resolve(rows);
+              void import('./livingWorld/knowledge').then(m=>m.currentTasks(rows)).then(resolve,reject);
+          };
           request.onerror = () => reject(request.error);
       });
   },
@@ -2463,7 +2621,8 @@ export const DB = {
   saveStoryTheater: async (entry: StoryTheaterEntry): Promise<void> => {
       const db = await openDB();
       const transaction = db.transaction(STORE_STORY_THEATERS, 'readwrite');
-      transaction.objectStore(STORE_STORY_THEATERS).put(entry);
+      const {noteSources,...settings}=entry;
+      transaction.objectStore(STORE_STORY_THEATERS).put(settings);
       return new Promise((resolve, reject) => {
           transaction.oncomplete = () => resolve();
           transaction.onerror = () => reject(transaction.error);
@@ -2816,8 +2975,9 @@ export const DB = {
   deleteWorld: async (id: string): Promise<void> => {
       const db = await openDB();
       // 连带删掉该世界的全部演绎历史
-      const tx = db.transaction([STORE_WORLDS, STORE_WORLD_EPISODES], 'readwrite');
+      const tx = db.transaction([STORE_WORLDS, STORE_WORLD_EPISODES, STORE_LIVING_WORLD], 'readwrite');
       tx.objectStore(STORE_WORLDS).delete(id);
+      tx.objectStore(STORE_LIVING_WORLD).delete(worldTickLedgerId(id));
       const epStore = tx.objectStore(STORE_WORLD_EPISODES);
       const cursorReq = epStore.index('worldId').openCursor(IDBKeyRange.only(id));
       cursorReq.onsuccess = () => {
@@ -3440,6 +3600,8 @@ export const DB = {
   importFullData: async (
       data: FullBackupData,
       options: {
+          mediaOnly?: boolean;
+          protectExisting?: boolean;
           beforeWrite?: (root: any, label: string) => Promise<void>;
           onProgress?: (progress: {
               label: string;
@@ -3490,10 +3652,22 @@ export const DB = {
               }
           }
       }
-      if (data.dateDeletionLedger?.length) await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(DATE_DELETION_STORE, 'readwrite');
-          deletionLedgers.forEach(l => tx.objectStore(DATE_DELETION_STORE).put(l));
-          tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error);
+      const plan = new RestorePlan();
+      const mediaOnly = options.mediaOnly || (!data.characters && !!data.mediaAssets);
+      if (mediaOnly && (data.characters || data.memoryNodes || data.memoryVectors || data.moneyLedger || data.gifts || data.dateDeletionLedger)) {
+          throw new Error('媒体补档包含不兼容的主数据，已停止恢复');
+      }
+      const protect = options.protectExisting && !mediaOnly;
+      if (protect && data.messages) plan.protect(STORE_MESSAGES, data.messages);
+      // Compare the rows that will actually be written, after normalization. A skipped
+      // or modified row with the same id must never authorize erasing the local copy.
+      const protectedStores = new Set([
+          STORE_GIFT_RECORDS, STORE_MESSAGE_FAVORITES, STORE_FOOD_ORDERS, STORE_MONEY_LEDGER,
+          STORE_GALLERY, STORE_STORY_THEATERS, STORE_WORLDBOOKS, 'memory_nodes',
+          STORE_LIVING_WORLD, STORE_WORLDS, STORE_WORLD_EPISODES,
+      ]);
+      if (data.dateDeletionLedger?.length) plan.write(DATE_DELETION_STORE, store => {
+          deletionLedgers.forEach(l => store.put(l));
       });
       const availableStores = [
           STORE_CHARACTERS, STORE_CHAR_GROUPS, STORE_MESSAGES, STORE_THEMES, STORE_EMOJIS, STORE_EMOJI_CATEGORIES,
@@ -3523,22 +3697,8 @@ export const DB = {
 
       const hasStore = (storeName: string) => availableStores.includes(storeName);
 
-      const waitForTransaction = (tx: IDBTransaction) => new Promise<void>((resolve, reject) => {
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
-          tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
-      });
-
-      const withStore = async (storeName: string, writer: (store: IDBObjectStore) => void): Promise<void> => {
-          if (!hasStore(storeName)) return;
-          const tx = db.transaction(storeName, 'readwrite');
-          try {
-              writer(tx.objectStore(storeName));
-          } catch (err) {
-              try { tx.abort(); } catch { /* ignore */ }
-              throw err;
-          }
-          await waitForTransaction(tx);
+      const withStore = async (name: string, op: (store: IDBObjectStore) => void) => {
+          if (hasStore(name)) plan.write(name, op);
       };
 
       const getAllFromStore = async <T,>(storeName: string): Promise<T[]> => {
@@ -3689,7 +3849,36 @@ export const DB = {
               }
               await beforeWrite(chunk, label, restoreAssets);
               await withStore(storeName, store => {
-                  chunk.forEach(item => store.put(item));
+                  for (const item of chunk) {
+                      if (mediaOnly && storeName === STORE_MESSAGES) {
+                          const req = store.get(item.id);
+                          req.onsuccess = () => {
+                              const old = req.result;
+                              if (!old) {
+                                  // Legacy media archives could carry a whole missing media row.
+                                  // Protected restores only fill slots that still exist on the device.
+                                  if (!options.protectExisting && (['image','emoji'].includes(item.type) ||
+                                      item.metadata?.cameraSnapshotRef || item.metadata?.cameraSnapshotExpired)) store.add(item);
+                                  return;
+                              }
+                              if (old.charId !== item.charId || old.groupId !== item.groupId ||
+                                  old.type !== item.type || old.timestamp !== item.timestamp) return;
+                              const metadata = { ...old.metadata };
+                              if (metadata.cameraSnapshotExpired && item.metadata?.cameraSnapshotRef) {
+                                  metadata.cameraSnapshotRef = item.metadata.cameraSnapshotRef;
+                                  delete metadata.cameraSnapshotExpired;
+                              }
+                              const content = ['image','emoji'].includes(old.type) && (!old.content || old.content === '[图片]')
+                                  ? item.content : old.content;
+                              store.put({ ...old, content, metadata });
+                          };
+                      } else if ((mediaOnly || options.protectExisting) && storeName === STORE_ASSETS && /^voice_/.test(item.id)) {
+                          const req = store.get(item.id);
+                          req.onsuccess = () => {
+                              if (!req.result?.data?.blob?.size && item.data?.blob instanceof Blob) store.put(item);
+                          };
+                      } else store.put(item);
+                  }
               });
               for (let j = i; j < end; j++) {
                   (items as any[])[j] = undefined;
@@ -3705,7 +3894,8 @@ export const DB = {
           restoreAssets = true
       ) => {
           if (!hasStore(storeName) || items === undefined || items === null) return;
-          await clearStore(storeName);
+          if (protect && protectedStores.has(storeName)) plan.protect(storeName, items);
+          if (!mediaOnly) await clearStore(storeName);
           await putItems(storeName, items, label, restoreAssets);
       };
 
@@ -3781,7 +3971,7 @@ export const DB = {
       await runSection('聊天记录', data.messages !== undefined, async () => {
           if (!hasStore(STORE_MESSAGES)) return;
           const isPatchMode = !hasCharacterBackup;
-          if (!isPatchMode) {
+          if (!isPatchMode && !mediaOnly) {
               await clearStore(STORE_MESSAGES);
           }
           await putItems(STORE_MESSAGES, data.messages || [], '聊天记录', true);
@@ -3801,7 +3991,9 @@ export const DB = {
           data.emojiCategories = undefined as any;
       }, data.emojiCategories?.length || 0);
       await runSection('系统资源', data.assets !== undefined, async () => {
-          await clearAndAdd(STORE_ASSETS, data.assets || [], '系统资源', true);
+          // Device-local pending requests must never be cleared or reactivated by a backup.
+          await mergeStore(STORE_ASSETS, (data.assets || []).filter(r =>
+              !r.id.startsWith('local_reply_v1_') && (!mediaOnly || !r.id.startsWith('mp_hwm_v1_'))), '系统资源', true);
           data.assets = undefined as any;
       }, data.assets?.length || 0);
       await runSection('日记贴纸', data.savedJournalStickers !== undefined, async () => {
@@ -3815,7 +4007,25 @@ export const DB = {
       }, data.galleryImages?.length || 0);
       // 留音海螺：纯数据回放（收藏是快照，恢复不触发任何 AI / 生图；旧备份缺此字段 → 跳过即视为空）。
       await runSection('留音海螺收藏', data.messageFavorites !== undefined, async () => {
-          await clearAndAdd(STORE_MESSAGE_FAVORITES, data.messageFavorites, '留音海螺收藏', true);
+          if (!mediaOnly) await clearAndAdd(STORE_MESSAGE_FAVORITES, data.messageFavorites, '留音海螺收藏', true);
+          else {
+              await beforeWrite(data.messageFavorites, '留音海螺补档', true);
+              for (const item of data.messageFavorites || []) {
+                  plan.write(STORE_MESSAGE_FAVORITES, store => {
+                      const req = store.get(item.id);
+                      req.onsuccess = () => {
+                          const old = req.result;
+                          if (!old || old.charId !== item.charId || old.favoritedAt !== item.favoritedAt ||
+                              old.sourceMessageId !== item.sourceMessageId || !old.metadataSnapshot?.mediaPending) return;
+                          if (item.mediaRef && (item.favoriteType === 'image' || old.mediaRef === item.mediaRef)) {
+                              const metadataSnapshot = { ...old.metadataSnapshot };
+                              delete metadataSnapshot.mediaPending;
+                              store.put({ ...old, mediaRef: item.mediaRef, metadataSnapshot });
+                          }
+                      };
+                  });
+              }
+          }
           data.messageFavorites = undefined as any;
       }, data.messageFavorites?.length || 0);
       // 「和 ta 一起听」：纯数据回放（恢复不自动发邀请 / 自动调 AI / 自动接受 / 新建 session）。
@@ -3871,7 +4081,8 @@ export const DB = {
           data.worldbooks = undefined as any;
       }, data.worldbooks?.length || 0);
       await runSection('剧情剧场', data.storyTheaters !== undefined, async () => {
-          await clearAndAdd(STORE_STORY_THEATERS, data.storyTheaters, '剧情剧场', false);
+          const entries=data.storyTheaters?.map(({noteSources,...entry})=>entry);
+          await clearAndAdd(STORE_STORY_THEATERS, entries, '剧情剧场', false);
           data.storyTheaters = undefined as any;
       }, data.storyTheaters?.length || 0);
       await runSection('剧情预设', data.storyTheaterPresets !== undefined, async () => {
@@ -3901,23 +4112,23 @@ export const DB = {
           data.customCreatorParts = undefined as any;
       }, data.customCreatorParts?.length || 0);
       await runSection('听歌房', data.vrMusicRoom !== undefined, async () => {
-          if (hasStore(STORE_VR_MUSIC) && data.vrMusicRoom) await DB.saveVRMusicRoom(data.vrMusicRoom);
+          if (hasStore(STORE_VR_MUSIC) && data.vrMusicRoom) await mergeStore(STORE_VR_MUSIC, [{ ...data.vrMusicRoom, id: 'state' }], '听歌房');
           data.vrMusicRoom = undefined as any;
       }, 1);
       await runSection('留言簿', data.vrGuestbook !== undefined, async () => {
-          if (hasStore(STORE_VR_GUESTBOOK) && data.vrGuestbook) await DB.saveVRGuestbook(data.vrGuestbook);
+          if (hasStore(STORE_VR_GUESTBOOK) && data.vrGuestbook) await mergeStore(STORE_VR_GUESTBOOK, [{ ...data.vrGuestbook, messages: data.vrGuestbook.messages || [], id: 'board' }], '留言簿');
           data.vrGuestbook = undefined as any;
       }, 1);
       await runSection('剧院剧本', data.vrScripts !== undefined, async () => {
-          if (hasStore(STORE_VR_SCRIPTS) && Array.isArray(data.vrScripts)) for (const s of data.vrScripts) await DB.saveVRScript(s);
+          if (hasStore(STORE_VR_SCRIPTS) && Array.isArray(data.vrScripts)) await mergeStore(STORE_VR_SCRIPTS, data.vrScripts, '剧本');
           data.vrScripts = undefined as any;
       }, data.vrScripts?.length || 0);
       await runSection('历史舞台剧', data.vrStagedPlays !== undefined, async () => {
-          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) for (const p of data.vrStagedPlays) await DB.saveVRStagedPlay(p);
+          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) await mergeStore(STORE_VR_PLAYS, data.vrStagedPlays, '舞台剧');
           data.vrStagedPlays = undefined as any;
       }, data.vrStagedPlays?.length || 0);
       await runSection('剧院预设', (data as any).vrPresets !== undefined, async () => {
-          if (hasStore(STORE_VR_PRESETS) && Array.isArray((data as any).vrPresets)) for (const p of (data as any).vrPresets) await DB.saveVRPreset(p);
+          if (hasStore(STORE_VR_PRESETS) && Array.isArray((data as any).vrPresets)) await mergeStore(STORE_VR_PRESETS, (data as any).vrPresets, '剧院预设');
           (data as any).vrPresets = undefined as any;
       }, (data as any).vrPresets?.length || 0);
       await runSection('邮局信件', data.vrLetters !== undefined, async () => {
@@ -3926,16 +4137,16 @@ export const DB = {
       }, data.vrLetters?.length || 0);
       await runSection('彼方设置', data.vrSettings !== undefined, async () => {
           if (hasStore(STORE_VR_SETTINGS) && Array.isArray(data.vrSettings)) {
-              for (const rec of data.vrSettings) await DB.saveVRSettingRecord(rec);
+              await mergeStore(STORE_VR_SETTINGS, data.vrSettings, '彼方设置');
           }
           data.vrSettings = undefined as any;
       }, data.vrSettings?.length || 0);
       await runSection('邮局身份', (data as any).vrPostOffice !== undefined, async () => {
-          importPostOfficeLocal((data as any).vrPostOffice);
+          plan.preference((data as any).vrPostOffice, importPostOfficeLocal);
           (data as any).vrPostOffice = undefined;
       }, 1);
       await runSection('信号坠落处', (data as any).vrSignal !== undefined, async () => {
-          importSignalLocal((data as any).vrSignal);
+          plan.preference((data as any).vrSignal, importSignalLocal);
           (data as any).vrSignal = undefined;
       }, 1);
       await runSection('家园世界', data.worlds !== undefined, async () => {
@@ -3962,18 +4173,23 @@ export const DB = {
                   const req = store.get(image.id);
                   req.onsuccess = () => {
                       const g = req.result;
-                      if (g?.image && g.eventKey === image.eventKey) store.put({ ...g, image: { ...g.image, imageRef: image.imageRef } });
+                      if (g?.image && (!options.protectExisting || !g.image.imageRef) && g.eventKey === image.eventKey) store.put({ ...g, image: { ...g.image, imageRef: image.imageRef } });
                   };
               });
           }
       });
       await runSection('礼物', data.gifts !== undefined, async () => {
-          const restored = await normalizeGiftRecordsAfterRestore(data.gifts, options.beforeWrite);
+          if (protect) await beforeWrite(data.gifts, '礼物', true);
+          const restored = await normalizeGiftRecordsAfterRestore(data.gifts, protect ? undefined : options.beforeWrite);
+          if (protect && restored.length !== data.gifts?.length) throw new Error('礼物记录不完整，已停止恢复。');
           await clearAndAdd(STORE_GIFT_RECORDS, restored, '礼物', false); // 资产已在 normalize 内经 beforeWrite 还原
           data.gifts = undefined as any;
       }, data.gifts?.length || 0);
       await runSection('外卖', data.foodCatalog !== undefined || data.foodOrders !== undefined, async () => {
-          const restored = await normalizeFoodBackupAfterRestore(data.foodCatalog, data.foodOrders, options.beforeWrite);
+          if (protect) await beforeWrite([data.foodCatalog, data.foodOrders], '外卖', true);
+          const restored = await normalizeFoodBackupAfterRestore(data.foodCatalog, data.foodOrders, protect ? undefined : options.beforeWrite);
+          if (protect && (restored.foodOrders.length !== (data.foodOrders?.length ?? 0) ||
+              restored.foodCatalog.length !== (data.foodCatalog?.length ?? 0))) throw new Error('商品或订单记录不完整，已停止恢复。');
           if (data.foodCatalog !== undefined) await clearAndAdd(STORE_FOOD_CATALOG, restored.foodCatalog, '外卖商品', false);
           if (data.foodOrders !== undefined) await clearAndAdd(STORE_FOOD_ORDERS, restored.foodOrders, '外卖订单', false);
           data.foodCatalog = undefined;
@@ -3988,30 +4204,30 @@ export const DB = {
           data.walletConfig = undefined;
       }, (data.moneyLedger?.length || 0) + (data.walletConfig ? 1 : 0));
       await runSection('家园本机配置', (data as any).worldHomeLocal !== undefined, async () => {
-          importWorldHomeLocal((data as any).worldHomeLocal); // 全局 API + 文风收藏
+          plan.preference((data as any).worldHomeLocal, importWorldHomeLocal); // 全局 API + 文风收藏
           (data as any).worldHomeLocal = undefined;
       }, 1);
       await runSection('瑞幸配置', (data as any).luckinLocal !== undefined, async () => {
-          importLuckinLocal((data as any).luckinLocal); // token + 启用状态
+          plan.preference((data as any).luckinLocal, importLuckinLocal); // token + 启用状态
           (data as any).luckinLocal = undefined;
       }, 1);
       await runSection('麦当劳配置', (data as any).mcdLocal !== undefined, async () => {
-          importMcdLocal((data as any).mcdLocal); // token + 启用状态
+          plan.preference((data as any).mcdLocal, importMcdLocal); // token + 启用状态
           (data as any).mcdLocal = undefined;
       }, 1);
       await runSection('MCP 服务器配置', (data as any).mcpLocal !== undefined, async () => {
-          importMcpLocal((data as any).mcpLocal); // 用户自配的 MCP 服务器列表
+          plan.preference((data as any).mcpLocal, importMcpLocal); // 用户自配的 MCP 服务器列表
           (data as any).mcpLocal = undefined;
       }, 1);
       await runSection('主动消息配置', (data as any).amsg2GlobalConfig !== undefined, async () => {
           // 必须在 OSContext 那段「导入后跟云端对一次账」之前落地：那段的第一道门是
           // 「本机有没有 Worker 地址」，地址还没写回去的话它会整段跳过，旧档角色留在
           // 云端的无主任务就没人取消，等用户手填回地址时照样到点推送。
-          await importAmsg2GlobalConfig((data as any).amsg2GlobalConfig);
+          plan.preference((data as any).amsg2GlobalConfig, importAmsg2GlobalConfig);
           (data as any).amsg2GlobalConfig = undefined;
       }, 1);
       await runSection('桌面皮肤偏好', (data as any).desktopSkinLocal !== undefined, async () => {
-          await importDesktopSkinLocal((data as any).desktopSkinLocal); // 界面配色 + 看板 banner（data URL→本机 blob）
+          plan.preference((data as any).desktopSkinLocal, importDesktopSkinLocal); // 界面配色 + 看板 banner（data URL→本机 blob）
           (data as any).desktopSkinLocal = undefined;
       }, 1);
       await runSection('歌曲', data.songs !== undefined, async () => {
@@ -4033,10 +4249,11 @@ export const DB = {
       await runSection('人生模拟', data.lifeSimState !== undefined, async () => {
           if (!hasStore(STORE_LIFE_SIM)) return;
           await beforeWrite(data.lifeSimState, '人生模拟', true);
+          const lifeSimState = data.lifeSimState;
           await withStore(STORE_LIFE_SIM, store => {
               store.clear();
-              if (data.lifeSimState) {
-                  store.put({ ...data.lifeSimState, id: 'main' });
+              if (lifeSimState) {
+                  store.put({ ...lifeSimState, id: 'main' });
               }
           });
           data.lifeSimState = undefined as any;
@@ -4068,7 +4285,7 @@ export const DB = {
               data.memoryVectors = undefined as any;
               return;
           }
-          await clearStore('memory_vectors');
+          if (!mediaOnly) await clearStore('memory_vectors');
           const CHUNK_SIZE = 50;
           const total = data.memoryVectors.length;
           for (let i = 0; i < total; i += CHUNK_SIZE) {
@@ -4187,10 +4404,21 @@ export const DB = {
                   }
               }
           }
+          const userProfile = data.userProfile;
+          if (mediaOnly) {
+              if (userProfile) plan.write(STORE_USER, store => {
+                  const current = store.get('me');
+                  current.onsuccess = () => {
+                      if (current.result) store.put({ ...current.result, avatar: current.result.avatar || userProfile.avatar,
+                          visualIdentity: current.result.visualIdentity || userProfile.visualIdentity });
+                  };
+              });
+              return;
+          }
           await withStore(STORE_USER, store => {
               store.clear();
-              if (data.userProfile) {
-                  store.put({ ...data.userProfile, id: 'me' });
+              if (userProfile) {
+                  store.put({ ...userProfile, id: 'me' });
               }
           });
           data.userProfile = undefined as any;
@@ -4199,17 +4427,20 @@ export const DB = {
       await runSection('银行状态', data.bankState !== undefined || data.bankDollhouse !== undefined, async () => {
           if (!hasStore(STORE_BANK_DATA)) return;
           await beforeWrite([data.bankState, data.bankDollhouse], '银行状态', true);
+          if (mediaOnly) return;
+          const { bankState, bankDollhouse } = data;
           await withStore(STORE_BANK_DATA, store => {
               store.clear();
-              if (data.bankState) {
-                  store.put({ ...data.bankState, id: 'main_state' });
+              if (bankState) {
+                  store.put({ ...bankState, id: 'main_state' });
               }
-              if (data.bankDollhouse) {
-                  store.put({ id: 'dollhouse_state', data: data.bankDollhouse });
+              if (bankDollhouse) {
+                  store.put({ id: 'dollhouse_state', data: bankDollhouse });
               }
           });
           data.bankState = undefined as any;
           data.bankDollhouse = undefined as any;
       }, (data.bankState ? 1 : 0) + (data.bankDollhouse ? 1 : 0));
+      await plan.commit(db);
   }, true)
 };

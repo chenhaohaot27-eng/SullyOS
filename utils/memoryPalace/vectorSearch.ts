@@ -97,6 +97,39 @@ function getWorker(): Worker | null {
  * @param topK 返回最多 topK 条，默认 20
  * @param remoteConfig 远程向量存储配置（可选，有配置时优先走远程）
  */
+// Share each page across all queries. Only top-K scores and one page of vectors
+// survive an iteration. Excluded, archived and unrelated actors' vectors are not read.
+export async function rankLocal(queries:Float32Array[], nodes:MemoryNode[], threshold=0.3, topK=30) {
+    const {openDB}=await import('../db');
+    const db=await openDB();
+    const active=nodes.filter(n=>!n.archived && n.embedded);
+    const best:VectorSearchResult[][]=queries.map(()=>[]);
+    for (let start=0;start<active.length;start+=128) {
+        const page=active.slice(start,start+128);
+        const tx=db.transaction('memory_vectors','readonly');
+        const store=tx.objectStore('memory_vectors');
+        const requests=page.map(n=>store.get(n.id));
+        await new Promise<void>((resolve,reject)=>{
+            tx.oncomplete=()=>resolve();
+            tx.onabort=()=>reject(tx.error);
+        });
+        requests.forEach(({result:v},i)=>{
+            if (!v || v.charId!==page[i].charId || v.deletionRevision!==page[i].deletionRevision) return;
+            const vec=ensureFloat32(v.vector);
+            queries.forEach((q,j)=>{
+                if (vec.length!==q.length) return;
+                const similarity=cosineSimilarity(q,vec);
+                if (similarity>=threshold) best[j].push({node:page[i],similarity});
+            });
+        });
+        for (const hits of best) {
+            hits.sort((a,b)=>b.similarity-a.similarity);
+            if (hits.length>topK) hits.length=topK;
+        }
+    }
+    return best;
+}
+
 export async function vectorSearch(
     queryVector: number[] | Float32Array,
     charId: string,

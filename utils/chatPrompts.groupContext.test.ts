@@ -25,6 +25,8 @@ describe('群聊背景注入 · 发言人真实标注', () => {
             { id: 'char-a', name: '阿一' },
             { id: 'char-b', name: '阿二' },
         ]);
+        await DB.saveMessage({charId:'user',groupId:'g-test',role:'user',type:'text',content:'无投递记录的旧话题'});
+        await DB.saveGroup(groups[0]);
         await DB.saveMessage({ charId: 'user', groupId: 'g-test', role: 'user', type: 'text', content: '今晚吃火锅吗' } as any);
         await DB.saveMessage({ charId: 'char-a', groupId: 'g-test', role: 'assistant', type: 'text', content: '我要毛肚' } as any);
         await DB.saveMessage({ charId: 'char-b', groupId: 'g-test', role: 'assistant', type: 'text', content: '加宽粉' } as any);
@@ -41,5 +43,6 @@ describe('群聊背景注入 · 发言人真实标注', () => {
         expect(injected).toContain('阿二: 加宽粉');
         expect(injected).toContain('群友: 幽灵发言');
         expect(injected).not.toContain('Member');
+        expect(injected).not.toContain('无投递记录的旧话题');
     });
 });

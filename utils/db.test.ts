@@ -63,12 +63,9 @@ describe('openDB 失效自愈', () => {
   });
 });
 
-// 现有版本高于当前 build 的 DB_VERSION 时 (用户先跑过更新的 build / 另一 tab 升过级 /
-// SW 缓存了更新的 bundle), 带 DB_VERSION 打开会抛 VersionError —— 旧逻辑直接 reject,
-// 整个 origin 的 IndexedDB 全挂 (SYSTEM ERROR、美化读不出来、线下进不去)。修复后回退到
-// 「不带版本号打开」, 连到现有更高版本 (store 是超集, 读写兼容)。
-describe('openDB 版本回退 (现有版本高于当前 build)', () => {
-  it('遇到 VersionError 时不带版本号回退打开, 不再整库报错', async () => {
+// Phase 01: higher versions may change semantics, even when all store names match.
+describe('旧页面不可接管新版存档', () => {
+  it('遇到 VersionError 拒绝旧页面并保留新库', async () => {
     await DB.deleteDB(); // 复位 + 清掉单例连接
 
     // 裸开一条「比 DB_VERSION 更高」的连接建库后关闭, 制造现有版本偏高的现场
@@ -79,10 +76,10 @@ describe('openDB 版本回退 (现有版本高于当前 build)', () => {
     });
     hi.close();
 
-    // openDB 带 DB_VERSION(<999) 打开 → VersionError → 回退到不带版本号 → 连到 v999
-    const db = await openDB();
-    expect(db).toBeTruthy();
-    expect(db.version).toBe(999);
+    await expect(openDB()).rejects.toThrow('更新版本');
+    await expect(openDB()).rejects.toThrow('更新版本');
+    const info = await indexedDB.databases();
+    expect(info.find(d => d.name === 'AetherOS_Data')?.version).toBe(999);
 
     await DB.deleteDB(); // 收尾, 避免污染后续用例
   });

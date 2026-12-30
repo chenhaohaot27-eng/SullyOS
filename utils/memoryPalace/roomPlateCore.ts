@@ -100,7 +100,7 @@ export function violatesBedroomRule(text: string): boolean {
 /**
  * 把 LLM 输出的完整新列表合并进现有门牌条目。
  *
- * - basedOn 命中现有标签 → 继承 id/firstLearnedAt，sourceCount+1，
+ * - basedOn 命中现有标签 → 继承 id/firstLearnedAt，不因模型再次整理增加独立印证数，
  *   文本未变时连 updatedAt 也不动（纯保留不算更新）
  * - 无 basedOn → 新条目
  * - 现有条目未被任何输出引用且未被原样保留 → 淘汰（容量压力语义）
@@ -140,14 +140,15 @@ export function mergePlateEntries(
                 text,
                 tag: tag ?? base.tag,
                 updatedAt: changed ? now : base.updatedAt,
-                sourceCount: base.sourceCount + 1,
+                ...(changed ? {confirmed:false} : {}),
+                sourceCount: base.sourceCount,
             });
         } else {
             // 同文本条目已存在但 LLM 忘了标 basedOn → 按原样保留而不是当新条目重开
             const sameText = existing.find(e => e.text === text && !usedIds.has(e.id));
             if (sameText) {
                 usedIds.add(sameText.id);
-                merged.push({ ...sameText, tag: tag ?? sameText.tag, sourceCount: sameText.sourceCount + 1 });
+                merged.push({ ...sameText, tag: tag ?? sameText.tag, sourceCount: sameText.sourceCount });
             } else {
                 merged.push({
                     id: generateEntryId(),
@@ -155,7 +156,7 @@ export function mergePlateEntries(
                     tag,
                     firstLearnedAt: now,
                     updatedAt: now,
-                    sourceCount: 1,
+                    sourceCount: 0,
                 });
             }
         }
@@ -349,7 +350,7 @@ export function mergeSubmissionsIntoEntries(
             tag,
             firstLearnedAt: now,
             updatedAt: now,
-            sourceCount: 1,
+            sourceCount: 0,
         });
         added++;
     }

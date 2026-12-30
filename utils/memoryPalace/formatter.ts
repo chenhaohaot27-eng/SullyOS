@@ -15,11 +15,24 @@
 import type { Anticipation, EventBox, MemoryNode, ScoredMemory } from './types';
 import { ROOM_CONFIGS, getRoomLabel } from './types';
 import { MemoryNodeDB, EventBoxDB } from './db';
-import { recordRecallReceipt } from './recallReceipts';
+import type { Message } from '../../types';
+import { canReadGroup } from '../individualMemory';
+import { verifiedNodes, asEvidence, stateKind } from './evidence';
+import { getLatestRecallReceipt, recordRecallReceipt } from './recallReceipts';
 import { formatMemoryDateWithDistance } from './memoryDate';
 
 const DEFAULT_MAX_OUTPUT_ITEMS = 15;
 const MAX_LIVE_NODES_PER_BOX = 8; // 单盒最多展开多少条活节点（防止超大盒污染）
+
+function mentions(value:string,reply:string) {
+    const normalize=(text:string)=>text.replace(/那次|上次|当时|我们|一起|还记得|[\s，。！？,.!?]/g,'');
+    const event=normalize(value), said=normalize(reply);
+    if (event.length<4 || !said) return false;
+    if (said.includes(event)) return true;
+    const terms=new Set<string>();
+    for (let i=1;i<Math.min(event.length,240);i++) terms.add(event.slice(i-1,i+1));
+    return terms.size>=5 && [...terms].filter(t=>said.includes(t)).length>=Math.ceil(terms.size*0.6);
+}
 
 interface RenderItem {
     /** 用于排序：取该 item 内最高的 finalScore */
@@ -54,11 +67,43 @@ export async function expandAndFormat(
     userName?: string,
     /** 注入上限。rerank 启用时传 15 + topN，让 rerank 额外召回的不被切。 */
     maxOutputItems: number = DEFAULT_MAX_OUTPUT_ITEMS,
+    snapshot?: MemoryNode[], explicit=false, history:readonly Message[]=[], current=()=>true,
 ): Promise<string> {
     const MAX_OUTPUT_ITEMS = maxOutputItems;
     // 0. 加载便利贴置顶记忆（pinnedUntil > now，不占 15 条名额）
     const now = Date.now();
-    const allCharNodes = await MemoryNodeDB.getByCharId(charId);
+    const source = snapshot ?? await MemoryNodeDB.getByCharId(charId);
+    const seen = explicit ? undefined : getLatestRecallReceipt(charId,now-30*60_000);
+    const recent = new Set(seen?.ids);
+    const mention = new Set(source.filter(n=>recent.has(n.id)).flatMap(n=>n.sourceMessageIds || []));
+    const ids = new Set(results.map(r=>r.node.id));
+    const boxes = new Set(results.map(r=>r.node.eventBoxId).filter(Boolean));
+    const selected=source.filter(n=>!n.archived && (ids.has(n.id) || (n.eventBoxId && boxes.has(n.eventBoxId))
+        || (n.pinnedUntil && n.pinnedUntil>now)));
+    // A receipt only proves inclusion. Suppression requires actual words spoken
+    // by this actor, in the current visible history. No wall clock for this.
+    const replies=explicit ? [] : history.slice(-12).filter(m=>m.role==='assistant' && m.type==='text'
+        && m.charId===charId && (!m.groupId || canReadGroup(m,charId))).map(m=>m.content);
+    const valid=await verifiedNodes(selected,charId);
+    if (!current()) return '';
+    const mentioned=valid.filter(n=>replies.length && (n.evidence?.map(r=>r.quote) || [n.content])
+        .some(value=>replies.some(reply=>mentions(value,reply))));
+    const told=new Set(mentioned.flatMap(n=>n.sourceMessageIds || []));
+    const toldBoxes=new Set(mentioned.map(n=>n.eventBoxId).filter(Boolean));
+    const allCharNodes=valid.flatMap(n=>{
+        // A summary is an index, not independent proof. Only replay cited material.
+        const value=asEvidence(n).content;
+        const said=mentioned.includes(n) || (n.eventBoxId && toldBoxes.has(n.eventBoxId))
+            || n.sourceMessageIds?.some(id=>told.has(id));
+        if (said && !stateKind(value) && !n.confirmed && !(n.pinnedUntil && n.pinnedUntil>now)) return [];
+        const recalled=said || recent.has(n.id) || n.sourceMessageIds?.some(id=>mention.has(id));
+        return [{...n,content:recalled ? '[近期已提供，仅影响行为，勿主动复述] '+value : value}];
+    });
+    const localNodeMap = new Map(allCharNodes.map(n => [n.id, n]));
+    results=results.flatMap(r=>{
+        const node=localNodeMap.get(r.node.id);
+        return node ? [{...r,node}] : [];
+    });
     const pinnedNodes = allCharNodes.filter(n => n.pinnedUntil && n.pinnedUntil > now && !n.archived);
     const pinnedIds = new Set(pinnedNodes.map(n => n.id));
 
@@ -93,7 +138,6 @@ export async function expandAndFormat(
 
     // 2. 加载所有 box 的完整内容
     const renderItems: RenderItem[] = [];
-    const localNodeMap = new Map(allCharNodes.map(n => [n.id, n]));
 
     for (const [boxId, hit] of boxHits) {
         const box = await EventBoxDB.getById(boxId);
@@ -118,6 +162,7 @@ export async function expandAndFormat(
     const finalItems = renderItems.slice(0, MAX_OUTPUT_ITEMS);
     const cutItems = renderItems.slice(MAX_OUTPUT_ITEMS);
 
+    if (!current()) return '';
     // ── 召回回执：把这次实际注入 prompt 的 memoryId 落到 localStorage ──
     // 用途见 ./recallReceipts.ts。便利贴也算注入（用户对某条便利贴可能纠正）。
     // 截断/过期记忆不计入（cut 部分没进 prompt，pinnedIds 已经过 archived 过滤）。
@@ -266,13 +311,13 @@ async function buildBoxItem(
     // 加载 summary（如有）
     let summary: MemoryNode | null = null;
     if (box.summaryNodeId) {
-        const s = localNodeMap.get(box.summaryNodeId) || (await MemoryNodeDB.getById(box.summaryNodeId)) || null;
+        const s = localNodeMap.get(box.summaryNodeId);
         if (s) summary = s;
     }
     // 加载活节点（按时间升序）
     const liveNodes: MemoryNode[] = [];
     for (const id of box.liveMemoryIds) {
-        const n = localNodeMap.get(id) || (await MemoryNodeDB.getById(id));
+        const n = localNodeMap.get(id);
         if (n && !n.archived) liveNodes.push(n);
     }
     liveNodes.sort((a, b) => a.createdAt - b.createdAt);
@@ -289,10 +334,7 @@ async function buildBoxItem(
     const liveToShow = liveNodes.slice(0, MAX_LIVE_NODES_PER_BOX);
     const omitted = liveNodes.length - liveToShow.length;
 
-    let body = `📦 **事件盒：${box.name}**`;
-    if (box.tags.length > 0) body += `  〈${box.tags.slice(0, 6).join(' · ')}〉`;
-    body += '\n';
-
+    let body = '📦 **事件盒**\n';
     if (summary) {
         const sDate = formatMemoryDateWithDistance(summary.createdAt, now);
         body += `_整合回忆_ (${sDate}, 重要性 ${summary.importance}, 已压缩 ${box.compressionCount} 次)\n`;

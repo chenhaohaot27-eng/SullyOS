@@ -5,7 +5,7 @@
  * - 图片 → mediaRef = 消息 content（blobref 令牌 / data URL / http，全部可恢复）；
  * - 语音 → mediaRef = assets store 的音频资产 key（`voice_msg_<id>`，与 Chat.tsx
  *   voiceAssetKey 同一约定）；判定依据：已有合成音频 或 原文带 <语音> 标签；
- * - 文字 → 只存 contentSnapshot（截断到 8000 字，防超长楼层把 store 撑爆）；
+ * - 文字 → 只存 contentSnapshot（保留完整原文）；
  * - metadataSnapshot 只放渲染所需最小字段（spokenText/lang），不保存大型上下文。
  */
 
@@ -68,7 +68,7 @@ export const buildMessageFavorite = (args: BuildMessageFavoriteArgs): MessageFav
         messageRole: msg.role,
         messageType: msg.type,
         favoriteType,
-        contentSnapshot: favoriteType === 'image' ? '' : content.slice(0, 8000),
+        contentSnapshot: favoriteType === 'image' ? '' : content,
         mediaRef: favoriteType === 'image'
             ? content
             : favoriteType === 'voice'
@@ -113,18 +113,29 @@ export async function toggleMessageFavorite(args: ToggleMessageFavoriteArgs): Pr
     const existingKey = `${MESSAGE_FAVORITE_ID_PREFIX}${msg.id}`;
     let favorited = wasFavorited;
     if (favorited === undefined) {
-        try {
-            const rows = await DB.getMessageFavorites(char.id);
-            favorited = rows.some(r => r.sourceMessageId === msg.id);
-        } catch {
-            favorited = false; // 读取失败按未收藏处理（与 Chat 现行为一致）
-        }
+        favorited = !!(await DB.getMessageFavoriteById(existingKey));
     }
     if (favorited) {
         await DB.deleteMessageFavorite(existingKey);
         return { added: false };
     }
     const favorite = buildMessageFavorite(args);
-    await DB.saveMessageFavorite(favorite);
-    return { added: true, favorite };
+    let audio: Blob | undefined;
+    if (favorite.favoriteType === 'voice') {
+        const stored = await DB.getAssetRaw(voiceAssetKeyForMessage(msg.id));
+        if (stored?.blob instanceof Blob && stored.blob.size &&
+            (!stored.originalText || stored.originalText === msg.content)) audio = stored.blob;
+        else if (args.voiceData?.url?.startsWith('blob:')) {
+            const b = await (await fetch(args.voiceData.url)).blob();
+            if (b.size) audio = b;
+        }
+        if (audio) {
+            favorite.mediaRef = 'voice_saved_' + crypto.randomUUID();
+            delete favorite.metadataSnapshot?.lazySynth;
+        } else {
+            favorite.mediaRef = undefined;
+            favorite.metadataSnapshot = { ...favorite.metadataSnapshot, originalUnavailable: true };
+        }
+    }
+    return { added: true, favorite: await DB.saveMessageFavorite(favorite, audio) };
 }

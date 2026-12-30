@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import type { PixelRoomMetadata } from './types';
-import { PixelRoomDB } from './pixelHomeDb';
+import { PixelRoomDB, PixelLayoutDB } from './pixelHomeDb';
 
 interface Props {
   charId: string;
@@ -50,9 +50,12 @@ const PixelRoomManager: React.FC<Props> = ({ charId, rooms, onChanged, onEnterRo
       addToast?.('至少保留一个房间', 'info');
       return;
     }
-    if (!window.confirm(`删除「${room.name}」？其中的家具布局也会一并删除。`)) return;
     run(async () => {
-      const removed = await PixelRoomDB.deleteRoom(charId, room.id);
+      const layout = await PixelLayoutDB.get(charId, room.id);
+      const items = layout?.furniture || [];
+      const summary = items.slice(0,6).map(f=>f.slotId).join('、') + (items.length>6?'…':'');
+      if (!window.confirm(`删除「${room.name}」并返回总图？将移除 ${items.length} 件家具的摆放，素材保留在素材库。${summary}`)) return;
+      const removed = await PixelRoomDB.deleteRoom(charId, room.id, layout);
       if (!removed) throw new Error('房间删除失败');
       addToast?.('房间已删除', 'success');
     });

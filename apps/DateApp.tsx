@@ -1,3 +1,7 @@
+import { sceneFor, scenePrompt, sceneVersion, commitMeeting, type Scene } from '../utils/meetingSession';
+import { beginTurn, closeTurn, failedTurn, lookupTurn, received, saveReceived, type Turn } from '../utils/replyJournal';
+import { localRoutes } from '../utils/candidateRoute';
+import { labels } from '../utils/chatReplyIssue';
 import { personalContext } from '../utils/individualMemory';
 import { withMemoryMutation } from '../utils/memoryMutationGate';
 
@@ -66,6 +70,13 @@ const DateApp: React.FC = () => {
     // 用户在编辑器里开始/保存才成为正式剧情），保证真正进入 StoryTheaterSession。
     const [meetStoryLaunch, setMeetStoryLaunch] = useState<{ title: string; premise: string; characterIds: string[] } | null>(null);
     // 本场见面的邀请上下文（sceneSeed/contextSummary/参与者）：peek 与整场 session 共用。
+    const invitation = useRef<Scene | null>(null);
+    const version = useRef('');
+    const sessionOwner = useRef('');
+    const priorState = useRef<DateState | undefined>(undefined);
+    const resumeSnapshot = useRef<DateState | undefined>(undefined);
+    const generation = useRef(0);
+    useEffect(() => () => { generation.current++; }, []);
     const [activeMeetingContext, setActiveMeetingContext] = useState<{ sceneSeed: string; contextSummary?: string; participantsText?: string } | null>(null);
 
     // 记忆宫殿（与聊天侧共用同一套上下文：同 charId、同高水位线）
@@ -99,7 +110,11 @@ const DateApp: React.FC = () => {
         if (initialIntent) applyLaunchIntent(initialIntent);
         const unsubscribeDate = dateLaunch.subscribe(applyLaunchIntent);
         // 见面邀请跳转：DateApp 已挂载时（从聊天直接跳）监听后续 launch 事件。
-        const unsubscribeMeet = meetingInviteLaunch.subscribe(intent => setPendingMeetInvite(intent));
+        const unsubscribeMeet = meetingInviteLaunch.subscribe(intent => {
+            if (meetingInviteLaunch.peek() !== intent) return;
+            meetingInviteLaunch.consume();
+            setPendingMeetInvite(intent);
+        });
         return () => {
             unsubscribeDate();
             unsubscribeMeet();
@@ -172,7 +187,7 @@ const DateApp: React.FC = () => {
     const [editTargetMsg, setEditTargetMsg] = useState<Message | null>(null);
     const [editContent, setEditContent] = useState('');
 
-    const char = characters.find(c => c.id === activeCharacterId);
+    const char = characters.find(c => c.id === ((mode === 'peek' || mode === 'session') ? sessionOwner.current : activeCharacterId));
     const historyGroups = useMemo(
         () => buildDateHistoryGroups(historyMessages, historyView, historySortOrder),
         [historyMessages, historyView, historySortOrder],
@@ -197,15 +212,14 @@ const DateApp: React.FC = () => {
         if (char) {
             // 见面记录只取最近窗口，不再把该角色全部聊天 getAll 进内存。
             // TODO(date-assets): 后续把角色立绘/背景本体迁到 assets store 后，这里还能再把 limit 放宽。
+            const owner = version.current;
             const filtered = await loadRecentDateMessages(char.id, limit);
+            if (owner !== version.current || sessionOwner.current !== char.id) return;
             setDateMessages(filtered);
             // 拿回来的比要的少 = 库里的见面记录已经取完，阅读模式不用再往前翻了。
             setDateHistoryReachedEnd(filtered.length < limit);
             
-            // 检查数据库中是否已经包含当前的 peekStatus（通过内容比对），避免重复保存
-            if (peekStatus && filtered.some(m => m.content === peekStatus && m.role === 'assistant')) {
-                setHasSavedOpening(true);
-            }
+
         }
     };
 
@@ -226,24 +240,19 @@ const DateApp: React.FC = () => {
         await loadDateMessages(nextLimit);
     };
 
-    // 见面「继续上次」崩溃自愈：若上次恢复会话时把 iOS WebKit 内容进程撑崩了
-    // (表现为反复灰屏/白屏「此网页反复出现问题」，非可捕获的 JS 异常)，那份重快照
-    // 的哨兵会残留到本次进见面。这里检出后丢弃有毒的 savedDateState（仅清恢复快照，
-    // 消息历史不动），避免用户永久卡在闪退死循环里。只在 DateApp 挂载时跑一次。
+    // A crashed tab cannot prove that the current snapshot is still the one it opened.
+    // Keep the saved progress. A new session replaces it only after its opening commits.
     useEffect(() => {
         const crashedCharId = takeCrashedDateResume();
-        if (!crashedCharId) return;
-        const crashed = characters.find(c => c.id === crashedCharId);
-        trackEvent('检出见面存档崩溃并清理', { 处理结果: crashed?.savedDateState ? '已清理存档' : '无存档可清' });
-        if (crashed?.savedDateState) {
-            updateCharacter(crashedCharId, { savedDateState: undefined });
-            addToast('上次见面异常退出，已清理存档，可重新开始', 'info');
+        if (crashedCharId && characters.some(c => c.id === crashedCharId && c.savedDateState)) {
+            addToast('上次见面异常退出，进度已保留。可选择新的见面。', 'info');
         }
-    }, []); // 仅挂载时检查一次
+    }, []);
 
     // --- Navigation Helpers ---
     const handleBack = () => {
         if (mode === 'peek') {
+            generation.current++;
             // 来自聊天：从感知页退出直接回聊天，不落在见面选择页
             if (cameFromChat) { returnToChat(); return; }
             setMode('select');
@@ -256,11 +265,19 @@ const DateApp: React.FC = () => {
     const formatTime = () => `${virtualTime.hours.toString().padStart(2, '0')}:${virtualTime.minutes.toString().padStart(2, '0')}`;
 
     // peek / send / reroll 共用的 LLM 调用（提示词构建统一在 utils/datePrompts.ts）
-    const callLLM = async (messages: ApiMessage[], temperature: number, actor = char): Promise<string> => {
+    const dateRoute = (messages: ApiMessage[]) => messages.some(m => Array.isArray(m.content) &&
+        m.content.some((part: any) => part.type !== 'text'))
+        ? { config: { ...apiConfig }, version: 'default' }
+        : localRoutes.resolve('date', apiConfig);
+    const callLLM = async (messages: ApiMessage[], temperature: number, actor = char, route = dateRoute(messages), requestId?: string): Promise<string> => {
+        const apiConfig = route.config;
         if (actor) {
             const notes = await personalContext(actor.id, String(messages.at(-1)?.content || ''), { groups, includeGroups: true }).catch(() => '');
             const budget = dateBudget(actor.id);
-            const added = budget ? excerpt(notes, budget === 'compact' ? 1500 : 8000) : notes;
+            const {memoryBoundary}=await import('../utils/memoryPalace/evidence');
+            const known=String(messages[0]?.content).includes(memoryBoundary) ? '' : await import('../utils/livingWorld/knowledge')
+                .then(m=>m.knownContext(actor.id,[],undefined,900,actor.contextUserStartMessageId));
+            const added = known + (budget ? excerpt(notes, budget === 'compact' ? 1500 : 8000) : notes);
             if (added && messages[0]?.role === 'system') messages = [{ ...messages[0], content: messages[0].content + added }, ...messages.slice(1)];
         }
         // Phase 2C：见面请求统一走 chatCompletionClient。OpenAI-compatible 仍请求
@@ -276,24 +293,22 @@ const DateApp: React.FC = () => {
             // 与私聊 (useChatAI.ts) 对齐，统一带 8000。
             max_tokens: 8000,
             stream: apiConfig.stream ?? false,
-        }, { maxRetries: 0 }).catch(error => {
+        }, { maxRetries: 0, requestId }).catch(error => {
             const code = classifyReplyError(error, 'REQUEST');
             if (!actor || (code !== 'CONTEXT' && code !== 'SIZE')) throw error;
-            const alreadyCompact = compactMeetings.current.has(actor.id);
             compactMeetings.current.add(actor.id);
-            throw new Error(alreadyCompact
-                ? '精简后仍超过接口上限，请检查超长设定、附件或模型限制。'
-                : '输入超过接口上限。请重试一次，将精简本角色的上下文，保留原记录。');
+            throw error;
         });
         // 思考型渠道会把正文塞进 reasoning_content、content 留空——直接取 content
         // 会拿到空串且不报错：感知页黑屏卡死（无按钮可退），会话里则落库空消息。
         const content = extractContent(data);
-        if (!content) throw new Error('模型返回了空回复，请重试或检查渠道/模型设置');
+        if (!content) throw new Error('EMPTY');
         return content;
     };
 
     // --- Resume / Start Logic ---
     const handleCharClick = (c: CharacterProfile) => {
+        invitation.current = null;
         if (c.savedDateState) {
             setPendingSessionChar(c);
         } else {
@@ -334,6 +349,11 @@ const DateApp: React.FC = () => {
         if (!pendingMeetInvite) return;
         const target = resolveMeetPrimaryChar(pendingMeetInvite);
         const current = pendingMeetInvite;
+        if (['declined','expired','cancelled'].includes(current.invitation.status)) {
+            setPendingMeetInvite(null);
+            invitation.current = null;
+            return;
+        }
         // 双向协议：玩家→角色的邀请，情境锚点用玩家附言表达「玩家主动邀请并已到场」。
         const fromPlayer = current.invitation.direction === 'user_to_character';
         const hint = {
@@ -372,9 +392,10 @@ const DateApp: React.FC = () => {
             return;
         }
         if (c.savedDateState) {
+            setMode('select');
             // 有旧存档：沿用既有"继续/新开"流程；上下文待新开时生效（继续旧进度不覆盖旧场景）。
             setPendingSessionChar(c);
-            setActiveMeetingContext(hint);
+            invitation.current = hint;
         } else {
             startPeek(c, hint);
         }
@@ -383,7 +404,7 @@ const DateApp: React.FC = () => {
 
     const dismissMeetInviteChoice = () => {
         setPendingMeetInvite(null);
-        setActiveMeetingContext(null);
+        invitation.current = null;
     };
 
     // 双向协议：launch 自带 surface（玩家邀请卡「进入陪伴 / 进入剧情」）时跳过「陪伴/剧情」
@@ -397,6 +418,16 @@ const DateApp: React.FC = () => {
         if (!pendingSessionChar) return;
         // 恢复尝试开始前先武装崩溃哨兵：若这份重快照在 iOS 上把内容进程撑崩，
         // 哨兵会残留到下次进见面被检出并清理（见挂载时的自愈 effect）。
+        generation.current++;
+        const snapshot = pendingSessionChar.savedDateState;
+        if (!snapshot) return;
+        version.current = sceneVersion(snapshot)!;
+        resumeSnapshot.current = snapshot;
+        sessionOwner.current = pendingSessionChar.id;
+        setDateMessages([]);
+        setPeekStatus(snapshot.peekStatus || '');
+        setActiveMeetingContext(sceneFor('resume', pendingSessionChar.savedDateState, invitation.current));
+        invitation.current = null;
         armDateResumeAttempt(pendingSessionChar.id);
         setActiveCharacterId(pendingSessionChar.id);
         setMode('session');
@@ -410,39 +441,28 @@ const DateApp: React.FC = () => {
         if (!pendingSessionChar) return;
         // 新会话没有恢复快照可重放，撤销任何残留哨兵。
         clearDateResumeAttempt();
-        updateCharacter(pendingSessionChar.id, { savedDateState: undefined });
+        // Keep the existing progress until the player accepts a successfully saved opening.
         trackEvent('选择见面存档处理方式', { choice: 'new' });
         trackEvent('见面存档选重新开始');
-        startPeek(pendingSessionChar);
+        startPeek(pendingSessionChar, sceneFor('new', undefined, invitation.current));
+        invitation.current = null;
         setPendingSessionChar(null);
     };
 
     // --- 关键修复: 进入 Session 时立即归档开场白 ---
     const handleEnterSession = async () => {
-        if (!char) return;
-
-        // 1. 如果有开场白且未保存，立即保存到数据库
-        // 这确保了 user 发送第一句话时，AI 能在历史记录里读到这个开场
-        // UPDATE: 添加 isOpening 标记，用于区分新会话
-        if (peekStatus && !hasSavedOpening) {
-            try {
-                await DB.saveMessage({
-                    charId: char.id,
-                    role: 'assistant',
-                    type: 'text',
-                    content: peekStatus,
-                    metadata: { source: 'date', isOpening: true } // Added Flag
-                });
-                setHasSavedOpening(true);
-            } catch (e) {
-                console.error("Failed to save opening", e);
-                // 落库失败不能静默：开场白进不了 DB，阅读模式/见面记录会缺这次开场，
-                // 表现和「阅读模式播旧剧情」一样，让用户知道出了什么事
-                addToast('开场白保存失败，本次开场可能不会出现在阅读模式', 'error');
-            }
+        if (!char || !peekStatus || hasSavedOpening) return;
+        const run = generation.current;
+        try {
+            await commitMeeting(char.id, { kind:'open', version:version.current, opening:peekStatus,
+                context:activeMeetingContext, expected:priorState.current });
+        } catch (e) {
+            if (run === generation.current) addToast((e as Error).message === 'STALE'
+                ? '已有更新的见面进度，请重新选择。' : '开场保存失败，原进度已保留。', 'error');
+            return;
         }
-
-        // 2. 切换模式并刷新数据
+        if (run !== generation.current) return;
+        setHasSavedOpening(true);
         setMode('session');
         trackEvent('走过去开始见面会话');
         await loadDateMessages(DATE_SESSION_MESSAGE_LIMIT);
@@ -451,8 +471,14 @@ const DateApp: React.FC = () => {
     // --- Peek (Generation) Logic ---
     // meetingHint：应约见面的邀请情境（显式传入，避免依赖异步 state）；无值走原逻辑。
     const startPeek = async (c: CharacterProfile, meetingHint?: { sceneSeed: string; contextSummary?: string; participantsText?: string } | null) => {
-        const hint = meetingHint ?? activeMeetingContext;
-        if (meetingHint) setActiveMeetingContext(meetingHint);
+        const hint = meetingHint ?? null;
+        const run = ++generation.current;
+        version.current = crypto.randomUUID();
+        sessionOwner.current = c.id;
+        priorState.current = c.savedDateState;
+        resumeSnapshot.current = undefined;
+        setDateMessages([]);
+        setActiveMeetingContext(hint);
         setActiveCharacterId(c.id);
         setMode('peek');
         setPeekLoading(true);
@@ -477,12 +503,12 @@ const DateApp: React.FC = () => {
                 ...(hint ? { sceneHint: hint } : {}),
             });
             const content = await callLLM(messages, apiConfig.temperature ?? 0.85, c);
-            setPeekStatus(content);
+            if (run === generation.current) setPeekStatus(content);
 
         } catch (e: any) {
-            setPeekError(e?.message || '未能获取角色状态，请重试。');
+            if (run === generation.current) setPeekError(labels[classifyReplyError(e, 'REQUEST')]);
         } finally {
-            setPeekLoading(false);
+            if (run === generation.current) setPeekLoading(false);
         }
     };
 
@@ -540,10 +566,53 @@ const DateApp: React.FC = () => {
         }
     }, [memoryPalaceConfig, apiConfig, userProfile?.name, updateCharacter, addToast]);
 
+    // Retry before vision, recall, prompt construction or the post-turn memory hook.
+    const recoverDate = async (prior: Turn, baseline: number, run: number, replace?: Message) => {
+        const session = version.current + (replace ? '/edit' : '/send');
+        if (!char || run !== generation.current || prior.actor !== char.id || prior.session !== session ||
+            prior.baseline !== baseline || !prior.text) throw new Error('STALE');
+        await saveReceived(prior, replace).catch(e => {
+            throw (e as Error).message === 'STALE' ? e : new Error('SAVE');
+        });
+        const fresh = await loadRecentDateMessages(char.id);
+        if (run !== generation.current) throw new Error('STALE');
+        setDateMessages(fresh);
+        if (replace?.metadata?.isOpening) setPeekStatus(prior.text);
+        markDateTurnDirty(char);
+        return prior.text;
+    };
+
+    const dateReply = async (messages: ApiMessage[], temperature: number, baseline: number, run: number, replace?: Message) => {
+        if (!char || run !== generation.current) throw new Error('STALE');
+        const route = dateRoute(messages);
+        const session = version.current + (replace ? '/edit' : '/send');
+        if (run !== generation.current || sessionOwner.current !== char.id) throw new Error('STALE');
+        const turn = await beginTurn(char.id, 'date', baseline, session, route.version);
+        let content: string;
+        try { content = await callLLM(messages, temperature, char, route, turn.request); }
+        catch (e) {
+            const code = await failedTurn(turn, e);
+            throw code === 'PENDING' ? new Error('PENDING') : e;
+        }
+        if (run !== generation.current) {
+            await closeTurn(turn, 'stopped');
+            throw new Error('STALE');
+        }
+        const saved = await received(turn, content);
+        await saveReceived(saved, replace).catch(e => {
+            throw (e as Error).message === 'STALE' ? e : new Error('SAVE');
+        });
+        if (run !== generation.current) throw new Error('STALE');
+        return content;
+    };
+
     // --- Session API Logic ---
     const handleSendMessage = async (text: string): Promise<string> => withMemoryMutation(async () => {
         if (!char) throw new Error("No char");
 
+        const run = ++generation.current;
+        const pending = await lookupTurn(char.id, 'date');
+        if (pending?.state === 'pending') throw new Error('PENDING');
         // 重发场景：如果 DB 里最后一条已经是这条 user 消息（上一轮发送后 API 失败 / 网络抖动等），
         // 就跳过重复落库，直接走 API。与 chat app 行为对齐，让用户按发送键即可重新触发 LLM。
         const recentCheck = await DB.getRecentMessagesByCharIdAndSource(char.id, 'date', 1);
@@ -552,9 +621,15 @@ const DateApp: React.FC = () => {
             && recentCheck[0].content === text
             && recentCheck[0].metadata?.source === 'date';
 
+        if (pending?.state === 'received') {
+            if (!isRetry) throw new Error('SAVE');
+            return recoverDate(pending, recentCheck[0].id, run);
+        }
+        let baseline = recentCheck[0]?.id;
         if (!isRetry) {
             // 1. Save User Msg
-            await DB.saveMessage({ charId: char.id, role: 'user', type: 'text', content: text, metadata: { source: 'date' } });
+            if (run !== generation.current || sessionOwner.current !== char.id) throw new Error('STALE');
+            baseline = await commitMeeting(char.id, { kind:'user', version:version.current, content:text, after:baseline ?? 0 });
             markDateTurnDirty(char);
         }
 
@@ -578,14 +653,9 @@ const DateApp: React.FC = () => {
             variant: 'send',
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
             // 应约见面：整场 session 持续注入邀请情境
-            ...(activeMeetingContext
-                ? { meetingContext: `到场：${activeMeetingContext.participantsText || char.name}。场景起点：${activeMeetingContext.sceneSeed}${activeMeetingContext.contextSummary ? `。赴约前背景：${activeMeetingContext.contextSummary}` : ''}` }
-                : {}),
+            meetingContext: scenePrompt(activeMeetingContext, char.name),
         });
-        const content = await callLLM(messages, apiConfig.temperature ?? 0.85);
-
-        // 3. Save AI Response
-        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: content, metadata: { source: 'date' } });
+        const content = await dateReply(messages, apiConfig.temperature ?? 0.85, baseline, run);
         markDateTurnDirty(char);
 
         // Refresh local state
@@ -600,8 +670,12 @@ const DateApp: React.FC = () => {
     const handleReroll = async (): Promise<string> => withMemoryMutation(async () => {
         if (!char || dateMessages.length === 0) throw new Error("No context");
 
+        const run = ++generation.current;
         const lastMsg = dateMessages[dateMessages.length - 1];
-        if (lastMsg.role !== 'assistant') throw new Error("Cannot reroll user message");
+        if (lastMsg.role !== 'assistant' || lastMsg.charId !== char.id) throw new Error('STALE');
+        const pending = await lookupTurn(char.id, 'date');
+        if (pending?.state === 'pending') throw new Error('PENDING');
+        if (pending?.state === 'received') return recoverDate(pending, lastMsg.id, run, lastMsg);
 
         // Keep the old reply until the replacement request succeeds.
         const allMsgs = await DB.getRecentMessagesByCharId(char.id, getDateContextFetchLimit(char), true);
@@ -621,20 +695,17 @@ const DateApp: React.FC = () => {
                 trace: isApiRequestCaptureArmed() ? new PeekTrace() : undefined,
                 userProfile,
                 allMsgs: preparedValidMsgs,
+                sceneHint: activeMeetingContext ?? undefined,
                 emojis,
                 useVisionDescriptions: apiConfig.visionApi?.enabled === true,
             });
-            const content = await callLLM(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9));
-            // 生成成功后才动库：先删旧开场、再带 isOpening 落新开场，请求失败时原剧情不丢
-            await DB.deleteMessage(lastMsg.id);
-            await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content, metadata: { source: 'date', isOpening: true } });
+            const content = await dateReply(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9), lastMsg.id, run, lastMsg);
             markDateTurnDirty(char);
             trackEvent('重掷见面回复', { 目标: '开场白' });
             // 阅读模式空会话时顶部渲染的开场 & 退出快照里的 peekStatus 同步成新开场
             setPeekStatus(content);
 
-            const freshMsgs = await DB.getMessagesByCharId(char.id, true);
-            setDateMessages(freshMsgs.filter(m => m.metadata?.source === 'date').sort((a,b) => a.timestamp - b.timestamp));
+            setDateMessages(await loadRecentDateMessages(char.id));
             return content;
         }
 
@@ -654,14 +725,11 @@ const DateApp: React.FC = () => {
             emojis,
             userText: lastUserMsg.content,
             variant: 'reroll',
+            meetingContext: scenePrompt(activeMeetingContext, char.name),
             useVisionDescriptions: apiConfig.visionApi?.enabled === true,
         });
         // Reroll 略调高温度求多样性，但绝不低于用户配置的基线。
-        const content = await callLLM(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9));
-
-        // 生成成功后才删旧回复：以前先删后调 API，请求一失败上一条剧情就永久消失
-        await DB.deleteMessage(lastMsg.id);
-        await DB.saveMessage({ charId: char.id, role: 'assistant', type: 'text', content: content, metadata: { source: 'date' } });
+        const content = await dateReply(messages, Math.max(apiConfig.temperature ?? 0.85, 0.9), lastMsg.id, run, lastMsg);
         markDateTurnDirty(char);
         trackEvent('重掷见面回复', { 目标: '回复' });
 
@@ -842,18 +910,29 @@ const DateApp: React.FC = () => {
         trackEvent('编辑见面记录里的一条消息');
     };
 
-    const onExitSession = (finalState: DateState) => {
+    const onExitSession = async (finalState: DateState) => {
+        generation.current++;
         // 用户主动保存并退出 = 干净退出，撤销恢复哨兵。
         clearDateResumeAttempt();
         if (char) {
-            updateCharacter(char.id, { savedDateState: finalState });
-            addToast('进度已保存', 'success');
+            try {
+                await commitMeeting(char.id, { kind:'save', state:finalState });
+                window.dispatchEvent(new CustomEvent('meeting-progress-saved', { detail: { charId:char.id } }));
+                addToast('进度已保存', 'success');
+            } catch (e) {
+                if ((e as Error).message !== 'STALE') {
+                    addToast('保存失败，请保留页面后重试。', 'error');
+                    return false;
+                }
+                addToast('进度已变更，未覆盖较新的见面。', 'info');
+            }
         }
         // 来自聊天：退出见面回聊天
-        if (cameFromChat) { returnToChat(); return; }
         setMode('select');
+        if (cameFromChat) returnToChat();
         setPeekStatus('');
         setHasSavedOpening(false);
+        return true;
     };
 
     // 从选择页直接进设置（不用先进见面再点菜单），改完立绘/观测等即时生效
@@ -1137,7 +1216,7 @@ const DateApp: React.FC = () => {
                     </div>
                 )}
 
-                <Modal isOpen={!!pendingSessionChar} title="发现进度" onClose={() => { setPendingSessionChar(null); if (cameFromChat) returnToChat(); }} footer={<div className="flex gap-3 w-full"><button onClick={handleStartNewSession} className="flex-1 py-3 bg-slate-100 rounded-2xl text-slate-600 font-bold">新的见面</button><button onClick={handleResumeSession} className="flex-1 py-3 bg-green-500 text-white rounded-2xl font-bold shadow-lg shadow-green-200">继续上次</button></div>}>
+                <Modal isOpen={!!pendingSessionChar} title="发现进度" onClose={() => { invitation.current = null; setPendingSessionChar(null); if (cameFromChat) returnToChat(); }} footer={<div className="flex gap-3 w-full"><button onClick={handleStartNewSession} className="flex-1 py-3 bg-slate-100 rounded-2xl text-slate-600 font-bold">新的见面</button><button onClick={handleResumeSession} className="flex-1 py-3 bg-green-500 text-white rounded-2xl font-bold shadow-lg shadow-green-200">继续上次</button></div>}>
                     <div className="text-center text-slate-500 text-sm py-4">检测到 {pendingSessionChar?.name} 有未结束的见面。<br/><span className="text-xs text-slate-400 mt-2 block">(存档时间: {pendingSessionChar?.savedDateState?.timestamp ? new Date(pendingSessionChar.savedDateState.timestamp).toLocaleString() : 'Unknown'})</span></div>
                 </Modal>
             </div>
@@ -1391,7 +1470,7 @@ const DateApp: React.FC = () => {
                              <div className="w-full flex gap-3">
                                  {/* 修改这里：调用 handleEnterSession 确保开场白被保存 */}
                                  <button onClick={handleEnterSession} className="flex-1 h-14 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm shadow-[0_0_20px_rgba(255,255,255,0.1)] active:scale-95 transition-transform hover:bg-neutral-200">走过去 (Approach)</button>
-                                 <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char); }} className="w-14 h-14 bg-neutral-800 text-white rounded-full flex items-center justify-center border border-neutral-700 shadow-lg active:scale-90 transition-transform"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg></button>
+                                 <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char, activeMeetingContext); }} className="w-14 h-14 bg-neutral-800 text-white rounded-full flex items-center justify-center border border-neutral-700 shadow-lg active:scale-90 transition-transform"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg></button>
                              </div>
                              <div className="flex flex-col items-center gap-3 text-[10px] text-neutral-600 font-medium tracking-wider"><button onClick={() => { setPreviousMode('peek'); setMode('settings'); trackEvent('打开见面设置面板', { from: 'peek' }); }} className="hover:text-neutral-400 transition-colors">布置场景 / 设定立绘</button><button onClick={handleBack} className="hover:text-neutral-400 transition-colors">悄悄离开</button></div>
                         </div>
@@ -1402,7 +1481,7 @@ const DateApp: React.FC = () => {
                 {!peekLoading && !peekStatus && (
                     <div className="flex-1 flex flex-col items-center justify-center gap-8 -mt-20 z-10 animate-fade-in">
                         <p role="alert" className="px-8 text-sm text-neutral-300 text-center break-words">{peekError || `未能感知到 ${char.name} 的状态`}</p>
-                        <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char); }} className="h-12 px-10 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm active:scale-95 transition-transform hover:bg-neutral-200">重新感知</button>
+                        <button onClick={() => { trackEvent('重新感知一次角色状态'); startPeek(char, activeMeetingContext); }} className="h-12 px-10 bg-white text-black rounded-full font-bold tracking-[0.1em] text-sm active:scale-95 transition-transform hover:bg-neutral-200">重新感知</button>
                         <button onClick={handleBack} className="text-[10px] text-neutral-600 font-medium tracking-wider hover:text-neutral-400 transition-colors">悄悄离开</button>
                     </div>
                 )}
@@ -1422,7 +1501,10 @@ const DateApp: React.FC = () => {
                     userProfile={userProfile}
                     messages={dateMessages}
                     peekStatus={peekStatus}
-                    initialState={char.savedDateState}
+                    key={version.current}
+                    initialState={resumeSnapshot.current}
+                    meetingContext={activeMeetingContext ?? undefined}
+                    meetingVersion={version.current}
                     onSendMessage={handleSendMessage}
                     onReroll={handleReroll}
                     onExit={onExitSession}

@@ -44,18 +44,30 @@ const SelectionFavoriteAffix: React.FC<SelectionFavoriteAffixProps> = ({ resolve
     useEffect(() => {
         const check = () => {
             const sel = window.getSelection();
-            const text = (sel?.toString() || '').replace(/\s+/g, ' ').trim();
-            const el = (!sel || sel.isCollapsed || !text) ? null : closestFragElement(sel);
+            const text = sel?.toString() || '';
+            const el = (!sel || sel.isCollapsed || !text.trim() || sel.rangeCount !== 1) ? null : closestFragElement(sel);
             if (!sel || !el) {
                 snapRef.current = null;
                 setVisible(false);
                 return;
             }
             // 快照时刻解析：目标消息 + 精确文本 + 节点内出现序号（重复内容区分）
-            const node = sel.anchorNode;
-            const nodeText = node?.textContent || '';
-            const prefix = nodeText.slice(0, sel.anchorOffset ?? 0);
-            const occurrence = Math.max(0, prefix.split(text).length - 1);
+            const range = sel.getRangeAt(0);
+            const end = range.endContainer;
+            const endEl = end instanceof Element ? end : end.parentElement;
+            const start = range.startContainer;
+            const startEl = (start instanceof Element ? start : start.parentElement)?.closest(`[${FRAG_MSG_ATTR}]`);
+            if (!startEl || endEl?.closest(`[${FRAG_MSG_ATTR}]`) !== startEl) {
+                snapRef.current = null;
+                setVisible(false);
+                return;
+            }
+            const before = document.createRange();
+            before.selectNodeContents(startEl);
+            before.setEnd(start, range.startOffset);
+            const prefix = before.toString();
+            let occurrence = 0;
+            for (let i = prefix.indexOf(text); i >= 0; i = prefix.indexOf(text, i + 1)) occurrence++;
             const msgId = Number(el.getAttribute(FRAG_MSG_ATTR));
             if (!Number.isFinite(msgId)) {
                 snapRef.current = null;
@@ -94,6 +106,16 @@ const SelectionFavoriteAffix: React.FC<SelectionFavoriteAffixProps> = ({ resolve
             onError?.('message_not_found');
             setVisible(false);
             return;
+        }
+        let offset = -1;
+        for (let i = 0; i <= snap.occurrence; i++) {
+            offset = msg.content.indexOf(snap.text, offset + 1);
+            if (offset < 0) {
+                onError?.('no_selection');
+                setVisible(false);
+                snapRef.current = null;
+                return;
+            }
         }
         onFavoriteText(msg, snap.text, snap.occurrence);
         snapRef.current = null;

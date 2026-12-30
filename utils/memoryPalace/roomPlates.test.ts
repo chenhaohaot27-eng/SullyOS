@@ -18,7 +18,7 @@ function entry(id: string, text: string, over: Partial<PlateEntry> = {}): PlateE
 }
 
 describe('mergePlateEntries — 合并语义', () => {
-    it('basedOn 引用旧条目：继承 id/firstLearnedAt，sourceCount+1', () => {
+    it('basedOn 引用旧条目：继承 id/firstLearnedAt，保持原有印证次数', () => {
         const existing = [entry('pe_a', '父母离异，由外婆和母亲带大')];
         const merged = mergePlateEntries('user_room', existing, [
             { text: '父母离异，由外婆和母亲带大；父亲再婚有妹妹后又离婚', basedOn: 'U0' },
@@ -26,7 +26,7 @@ describe('mergePlateEntries — 合并语义', () => {
         expect(merged).toHaveLength(1);
         expect(merged[0].id).toBe('pe_a');
         expect(merged[0].firstLearnedAt).toBe(NOW - 86400_000);
-        expect(merged[0].sourceCount).toBe(2);
+        expect(merged[0].sourceCount).toBe(1);
         expect(merged[0].updatedAt).toBe(NOW); // 文本变了 → updatedAt 刷新
     });
 
@@ -36,7 +36,7 @@ describe('mergePlateEntries — 合并语义', () => {
             { text: '目前不住家里，和男友同居', basedOn: 'U0' },
         ], NOW);
         expect(merged[0].updatedAt).toBe(NOW - 86400_000);
-        expect(merged[0].sourceCount).toBe(2);
+        expect(merged[0].sourceCount).toBe(1);
     });
 
     it('旧条目未被输出即淘汰（容量压力语义）', () => {
@@ -59,7 +59,7 @@ describe('mergePlateEntries — 合并语义', () => {
         const merged = mergePlateEntries('user_room', [], [{ text: '常提到朋友小美：大学室友' }], NOW);
         expect(merged).toHaveLength(1);
         expect(merged[0].firstLearnedAt).toBe(NOW);
-        expect(merged[0].sourceCount).toBe(1);
+        expect(merged[0].sourceCount).toBe(0);
     });
 
     it('超过房间条目上限时裁剪', () => {

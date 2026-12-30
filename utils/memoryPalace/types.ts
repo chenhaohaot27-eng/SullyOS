@@ -56,7 +56,12 @@ export function getRoomLabel(room: MemoryRoom, userName?: string): string {
 // ─── 记忆节点 ─────────────────────────────────────────
 
 export interface MemoryNode {
+    /** Mixed date source awaiting manual review. Never use in model context. */
+    reviewOriginal?: string;
     sourceMessageIds?: number[];
+    // Store pointers, never a second transcript. Re-check against live messages before use.
+    evidence?: Array<{ id:number; time:number; edit?:string; group?:string; quote:string }>;
+    confirmed?: boolean;
     sourceScope?: 'message' | 'batch';
     sourceMemoryIds?: string[];
     deletionRevision?: number;
@@ -173,6 +178,7 @@ export interface MemoryLink {
  * 原活节点全部 archived=true 不再参与召回，box.compressionCount++
  */
 export interface EventBox {
+    pendingCompression?: { version: string; summary?: MemoryNode; name?: string };
     id: string;                     // eb_xxx
     charId: string;
     name: string;                   // 盒名（LLM 生成，首次创建时给）
@@ -260,6 +266,7 @@ export type PlateRoom = 'user_room' | 'self_room' | 'bedroom' | 'study';
 export const PLATE_ROOMS: PlateRoom[] = ['user_room', 'self_room', 'bedroom', 'study'];
 
 export interface PlateEntry {
+    confirmed?: boolean;
     id: string;             // pe_xxx
     text: string;           // 梗概条目，目标 ≤ PLATE_ENTRY_TARGET_CHARS 字
     firstLearnedAt: number; // 首次蒸馏出这条认知的时间（"你是第三个月才跟我说家里的事"）
@@ -370,6 +377,7 @@ export const PERSONALITY_WEIGHTS: Record<PersonalityStyle, Record<LinkType, numb
 // ─── Embedding 配置（独立于聊天 API） ─────────────────
 
 export interface EmbeddingConfig {
+    interactionId?:string;
     baseUrl: string;            // OpenAI 兼容端点，如 https://api.siliconflow.cn/v1
     apiKey: string;
     model: string;              // 默认 text-embedding-3-small

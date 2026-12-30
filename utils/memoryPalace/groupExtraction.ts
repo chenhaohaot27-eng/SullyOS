@@ -12,10 +12,12 @@ import type { Message } from '../../types';
 import type { MemoryRoom } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
-import { safeParseJsonArray } from './jsonUtils';
+import { playerSource } from './evidence';
 
 /** 群记忆草稿——尚未指派 charId（一份记忆稍后会复制给每个成员持久化） */
 export interface GroupMemoryDraft {
+    sourceMessageIds:number[];
+    quote?:string;
     content: string;
     room: MemoryRoom;
     tags: string[];
@@ -82,8 +84,8 @@ function buildGroupConversationText(messages: Message[], speakerNameOf: (m: Mess
         if (m.type === 'image') content = '[图片]';
         else if (m.type === 'emoji') content = `[表情包]`;
         else if (m.type === 'transfer') content = `[红包: ${m.metadata?.amount ?? ''}]`;
-        else content = (m.content || '').slice(0, 600);
-        return `[${time}] ${name}: ${content}`;
+        else content = m.content || '';
+        return `[消息ID:${m.id}][${time}] ${name}: ${content}`;
     }).join('\n');
 }
 
@@ -104,7 +106,7 @@ export async function extractGroupMemoriesFromBuffer(
     speakerNameOf: (m: Message) => string,
     llmConfig: LightLLMConfig,
 ): Promise<GroupExtractionResult> {
-    if (messages.length === 0) return { drafts: [] };
+    if (!messages.some(playerSource)) return { drafts: [] };
 
     const conversationText = buildGroupConversationText(messages, speakerNameOf);
     const memberList = memberNames.join('、');
@@ -121,6 +123,8 @@ ${buildGroupRulesBlock(groupName, memberNames, userLabel)}
 [
   {
     "content": "在【${groupName}】里，...",
+    "quote": "玩家实际陈述的原话，排除复述、猜想、梦和虚构前史",
+    "sourceMessageIds": [实际支撑该条的消息ID],
     "room": "living_room",
     "importance": 5,
     "mood": "neutral",
@@ -155,12 +159,13 @@ ${buildGroupRulesBlock(groupName, memberNames, userLabel)}
             2, 180_000, { appName: '记忆宫殿', purpose: '群记忆提取' }
         );
 
-        const reply = data.choices?.[0]?.message?.content || '';
-        const parsed = safeParseJsonArray(reply);
-
-        if (parsed.length === 0 && reply.trim().length > 0) {
-            console.warn(`🏰 [GroupExtraction] LLM 返回了内容但 JSON 解析为空数组。原始回复前200字: ${reply.slice(0, 200)}`);
-        }
+        const choice=data.choices?.[0];
+        if (choice?.message?.refusal || (choice?.finish_reason && choice.finish_reason!=='stop')) throw Error();
+        const reply=choice?.message?.content?.trim() || '';
+        const parsed=JSON.parse(reply.match(/^```(?:json)?\s*([\s\S]+?)\s*```$/i)?.[1] ?? reply);
+        const ids=new Set(messages.map(m=>m.id));
+        if (!Array.isArray(parsed) || parsed.some(p=>!p?.content || !p.room || !Array.isArray(p.sourceMessageIds) ||
+            !p.sourceMessageIds.length || p.sourceMessageIds.some((id:number)=>!ids.has(id)))) throw Error();
 
         const msgTimestamps = messages.map(m => m.timestamp).filter(t => t > 0);
         const midTime = msgTimestamps.length > 0
@@ -170,7 +175,7 @@ ${buildGroupRulesBlock(groupName, memberNames, userLabel)}
         const drafts: GroupMemoryDraft[] = parsed
             .filter((item: any) => item && typeof item.content === 'string' && item.content.trim() && item.room)
             .map((item: any): GroupMemoryDraft => ({
-                content: item.content,
+                content:item.content, quote:item.quote, sourceMessageIds:item.sourceMessageIds,
                 room: (VALID_ROOMS.includes(item.room as MemoryRoom) ? item.room : 'living_room') as MemoryRoom,
                 tags: Array.isArray(item.tags) ? item.tags : [],
                 importance: Math.max(1, Math.min(10, Math.round(item.importance || 5))),
@@ -184,6 +189,6 @@ ${buildGroupRulesBlock(groupName, memberNames, userLabel)}
         return { drafts };
     } catch (err: any) {
         console.warn(`❌ [GroupExtraction] 群记忆提取失败 (${messages.length} 条消息): ${err.message}`);
-        return { drafts: [] };
+        throw new Error('群记忆提取未完成，保留上次进度');
     }
 }

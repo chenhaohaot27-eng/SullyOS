@@ -110,11 +110,12 @@ export const CharacterGroupFilterBar: React.FC<FilterBarProps> = ({ characters, 
 
 /** 剧情在分组筛选里所属的组 key：具体分组 id、GROUP_FILTER_UNGROUPED 或 GROUP_FILTER_ALL（不筛选）。 */
 export const resolveStoryTheaterGroupKey = (
-    entry: Pick<StoryTheaterEntry, 'characterGroupId' | 'characterIds'>,
+    entry: Pick<StoryTheaterEntry, 'characterGroupId' | 'characterIds' | 'groupFrozen'>,
     characters: CharacterProfile[],
     groups: CharacterGroup[],
 ): string => {
     // 已保存快照优先；分组已被删 → 按未分组处理（与角色 groupId 指向已删分组同样的规则）
+    if (entry.groupFrozen && !entry.characterGroupId) return GROUP_FILTER_UNGROUPED;
     if (entry.characterGroupId) {
         return groups.some(g => g.id === entry.characterGroupId) ? entry.characterGroupId : GROUP_FILTER_UNGROUPED;
     }
@@ -152,7 +153,7 @@ export const snapshotStoryCharacterGroupId = (
     characters: CharacterProfile[],
     groups: CharacterGroup[],
 ): StoryTheaterEntry => {
-    if (entry.characterGroupId) return entry;
+    if (entry.characterGroupId || entry.groupFrozen) return entry;
     const ids = Array.isArray(entry.characterIds) ? entry.characterIds.filter(Boolean) : [];
     if (ids.length === 0) return entry;
     const cast = ids.map(id => characters.find(c => c.id === id));
